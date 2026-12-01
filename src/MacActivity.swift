@@ -1,0 +1,1260 @@
+import AppKit
+import Foundation
+
+// Mac Activity: a floating triage dashboard. The Python collector streams JSON samples;
+// this window shows what is slowing the Mac down, in priority order, and can quit offenders.
+
+enum Palette {
+    static let background = NSColor(srgbRed: 0.075, green: 0.085, blue: 0.105, alpha: 1)
+    static let card = NSColor(srgbRed: 0.105, green: 0.12, blue: 0.145, alpha: 1)
+    static let text = NSColor(srgbRed: 0.90, green: 0.92, blue: 0.94, alpha: 1)
+    static let secondary = NSColor(srgbRed: 0.57, green: 0.63, blue: 0.70, alpha: 1)
+    static let green = NSColor(srgbRed: 0.40, green: 0.84, blue: 0.58, alpha: 1)
+    static let red = NSColor(srgbRed: 1, green: 0.48, blue: 0.46, alpha: 1)
+    static let cyan = NSColor(srgbRed: 0.39, green: 0.79, blue: 0.94, alpha: 1)
+    static let amber = NSColor(srgbRed: 0.98, green: 0.77, blue: 0.37, alpha: 1)
+    static let purple = NSColor(srgbRed: 0.76, green: 0.65, blue: 0.99, alpha: 1)
+}
+
+enum Level: String {
+    case ok, warning, critical
+    var color: NSColor {
+        switch self {
+        case .ok: return Palette.green
+        case .warning: return Palette.amber
+        case .critical: return Palette.red
+        }
+    }
+    var word: String {
+        switch self {
+        case .ok: return "OK"
+        case .warning: return "WARNING"
+        case .critical: return "CRITICAL"
+        }
+    }
+}
+
+func label(_ text: String = "", color: NSColor = Palette.text) -> NSTextField {
+    let field = NSTextField(labelWithString: text)
+    field.textColor = color
+    field.lineBreakMode = .byTruncatingTail
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    return field
+}
+
+func stack(_ orientation: NSUserInterfaceLayoutOrientation, spacing: CGFloat = 10) -> NSStackView {
+    let view = NSStackView()
+    view.orientation = orientation
+    view.spacing = spacing
+    view.alignment = orientation == .vertical ? .leading : .centerY
+    return view
+}
+
+func fill(_ child: NSView, in parent: NSView, padding: CGFloat = 0) {
+    child.translatesAutoresizingMaskIntoConstraints = false
+    parent.addSubview(child)
+    NSLayoutConstraint.activate([
+        child.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: padding),
+        child.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -padding),
+        child.topAnchor.constraint(equalTo: parent.topAnchor, constant: padding),
+        child.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -padding),
+    ])
+}
+
+func memText(_ mib: Double) -> String {
+    mib >= 1024 ? String(format: "%.1f GB", mib / 1024) : String(format: "%.0f MB", mib)
+}
+
+func num(_ value: Double?, _ digits: Int = 1) -> String {
+    guard let value else { return "—" }
+    return String(format: "%.\(digits)f", value)
+}
+
+func durationText(_ seconds: Double?) -> String {
+    guard let seconds, seconds >= 0 else { return "—" }
+    let minutes = Int(seconds / 60), hours = minutes / 60, days = hours / 24
+    if days >= 1 { return "\(days) d \(hours % 24) h" }
+    if hours >= 1 { return "\(hours) h \(minutes % 60) m" }
+    return "\(max(1, minutes)) m"
+}
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+// A label that wraps onto several lines and reports the right height for its width.
+final class WrapField: NSTextField {
+    override func layout() {
+        super.layout()
+        if preferredMaxLayoutWidth != bounds.width {
+            preferredMaxLayoutWidth = bounds.width
+            invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+// A label that can paint a proportional bar behind its text (used for table rows).
+final class BarField: NSTextField {
+    var fraction: CGFloat = 0
+    var barColor: NSColor = .clear
+    override func draw(_ dirtyRect: NSRect) {
+        if fraction > 0 {
+            barColor.withAlphaComponent(0.26).setFill()
+            let width = max(6, bounds.width * min(1, fraction))
+            NSBezierPath(roundedRect: NSRect(x: 0, y: 1, width: width, height: max(0, bounds.height - 2)),
+                         xRadius: 4, yRadius: 4).fill()
+        }
+        super.draw(dirtyRect)
+    }
+}
+
+final class LevelBar: NSView {
+    var fraction: CGFloat = 0 { didSet { needsDisplay = true } }
+    var color: NSColor = Palette.green { didSet { needsDisplay = true } }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 10) }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(white: 1, alpha: 0.09).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+        let value = min(1, max(0, fraction))
+        guard value > 0 else { return }
+        color.setFill()
+        let rect = NSRect(x: 0, y: 0, width: max(bounds.height, bounds.width * value), height: bounds.height)
+        NSBezierPath(roundedRect: rect, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+    }
+}
+
+final class CoreBars: NSView {
+    var values: [Double] = [] { didSet { needsDisplay = true } }
+    var barHeight: CGFloat = 28 { didSet { invalidateIntrinsicContentSize() } }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: barHeight) }
+    override func draw(_ dirtyRect: NSRect) {
+        guard !values.isEmpty else { return }
+        let gap: CGFloat = 4
+        let width = (bounds.width - gap * CGFloat(values.count - 1)) / CGFloat(values.count)
+        guard width > 1 else { return }
+        for (index, value) in values.enumerated() {
+            let x = CGFloat(index) * (width + gap)
+            NSColor(white: 1, alpha: 0.09).setFill()
+            NSBezierPath(roundedRect: NSRect(x: x, y: 0, width: width, height: bounds.height),
+                         xRadius: 3, yRadius: 3).fill()
+            let clamped = min(100, max(0, value))
+            (clamped > 85 ? Palette.red : clamped > 50 ? Palette.amber : Palette.green).setFill()
+            NSBezierPath(roundedRect: NSRect(x: x, y: 0, width: width, height: max(2, bounds.height * CGFloat(clamped / 100))),
+                         xRadius: 3, yRadius: 3).fill()
+        }
+    }
+}
+
+final class MetricHeader: NSTableHeaderCell {
+    var alignRight = false
+    override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignRight ? .right : .left
+        let text = NSAttributedString(string: stringValue, attributes: [
+            .font: font ?? NSFont.systemFont(ofSize: 12),
+            .foregroundColor: Palette.secondary,
+            .paragraphStyle: style,
+        ])
+        let rect = NSRect(x: cellFrame.minX + 4,
+                          y: cellFrame.midY - text.size().height / 2,
+                          width: cellFrame.width - 8, height: text.size().height)
+        text.draw(in: rect)
+    }
+}
+
+// MARK: - Data from the collector
+
+struct Member: Decodable {
+    let pid: Int
+    let name: String
+    let ram: Double
+    let cmprs: Double
+    let cpu: Double
+    let up: Double?
+}
+struct ProcessGroup: Decodable {
+    let name: String
+    let count: Int
+    let pids: [Int]
+    let main: Int
+    let ram: Double
+    let cmprs: Double
+    let cpu: Double
+    let read: Double
+    let write: Double
+    let hidden: Bool
+    let total: Double
+    let io: Double
+    var owner: String? = nil
+    var ownerPids: [Int]? = nil
+    var path: String? = nil
+    var up: Double? = nil
+    var members: [Member]? = nil
+    var reason: String? = nil
+    var frees: Double? = nil
+}
+struct SystemInfo: Decodable {
+    let memTotal: Double
+    let used: Double
+    let app: Double
+    let wired: Double
+    let compressed: Double
+    let cached: Double
+    let freePct: Double?
+    let pressure: Int
+    let swapUsed: Double
+    let swapTotal: Double
+    let swapRate: Double
+    let load1: Double
+    let load5: Double
+    let load15: Double
+    let cpu: Double?
+    let cores: Int
+    let perCore: [Double]
+    let efficiencyCores: Int
+}
+struct Verdict: Decodable {
+    let level: String
+    let title: String
+    let detail: String
+}
+struct DiskRates: Decodable {
+    let read: Double
+    let write: Double
+}
+struct PingInfo: Decodable {
+    let target: String
+    let ok: Bool?
+    let ms: Double?
+}
+struct Snapshot: Decodable {
+    let system: SystemInfo
+    let levels: [String: String]
+    let verdict: Verdict
+    let memTop: [ProcessGroup]
+    let cpuTop: [ProcessGroup]
+    let diskTop: [ProcessGroup]
+    let fixes: [ProcessGroup]
+    let interface: String
+    let down: Double?
+    let up: Double?
+    let disk: DiskRates?
+    let topAvailable: Bool
+    let pings: [PingInfo]
+}
+
+// MARK: - Tables
+
+final class MetricTable: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    let table = NSTableView()
+    let scroll = NSScrollView()
+    var rows: [[String]] = []
+    var fractions: [CGFloat] = []
+    var size: CGFloat = 16
+    var accent: NSColor
+    let rowCount: Int
+    var onClick: ((Int) -> Void)?
+    private let preferredWidths: [CGFloat]
+    private var height: NSLayoutConstraint!
+
+    init(columns: [(String, CGFloat)], rows: Int, accent: NSColor) {
+        self.accent = accent
+        rowCount = rows
+        preferredWidths = columns.map { $0.1 }
+        super.init()
+        for (index, specification) in columns.enumerated() {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(index)))
+            column.title = specification.0
+            let header = MetricHeader(textCell: specification.0)
+            header.alignRight = index > 0
+            column.headerCell = header
+            column.width = specification.1
+            column.minWidth = index == 0 ? 90 : min(specification.1, 50)
+            column.resizingMask = index == 0 ? .autoresizingMask : .userResizingMask
+            table.addTableColumn(column)
+        }
+        table.dataSource = self
+        table.delegate = self
+        table.target = self
+        table.action = #selector(clicked)
+        table.backgroundColor = .clear
+        table.headerView = NSTableHeaderView()
+        table.usesAlternatingRowBackgroundColors = false
+        table.intercellSpacing = NSSize(width: 8, height: 3)
+        table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        table.selectionHighlightStyle = .none
+        table.focusRingType = .none
+        scroll.documentView = table
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = false
+        scroll.hasHorizontalScroller = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        height = scroll.heightAnchor.constraint(equalToConstant: 200)
+        height.isActive = true
+        resize(size)
+    }
+
+    @objc func clicked() {
+        let row = table.clickedRow
+        if row >= 0 && row < rows.count { onClick?(row) }
+    }
+
+    func resize(_ fontSize: CGFloat) {
+        size = fontSize
+        table.rowHeight = ceil(size * 1.55)
+        let header = size + 12
+        height.constant = (table.rowHeight + table.intercellSpacing.height) * CGFloat(rowCount) + header + 4
+        table.headerView?.frame.size.height = header
+        for (index, column) in table.tableColumns.enumerated() {
+            column.headerCell.font = .systemFont(ofSize: max(12, size - 2), weight: .medium)
+            if index > 0 { column.width = preferredWidths[index] * size / 16 }
+        }
+        table.reloadData()
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rowCount }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard let column = tableColumn, let index = Int(column.identifier.rawValue) else { return nil }
+        let id = NSUserInterfaceItemIdentifier("cell")
+        let field: BarField
+        if let reused = tableView.makeView(withIdentifier: id, owner: self) as? BarField {
+            field = reused
+        } else {
+            field = BarField(labelWithString: "")
+            field.identifier = id
+            field.lineBreakMode = .byTruncatingTail
+        }
+        field.font = .monospacedSystemFont(ofSize: size, weight: .regular)
+        field.textColor = index == 0 ? Palette.text : accent
+        field.alignment = index == 0 ? .left : .right
+        field.barColor = accent
+        field.fraction = index == 0 && row < fractions.count ? fractions[row] : 0
+        field.stringValue = row < rows.count && index < rows[row].count ? rows[row][index] : ""
+        field.toolTip = field.stringValue
+        field.needsDisplay = true
+        return field
+    }
+
+    func set(_ values: [[String]], fractions: [CGFloat]) {
+        rows = values
+        self.fractions = fractions
+        table.reloadData()
+    }
+}
+
+// MARK: - Collector process
+
+final class Collector {
+    var process: Process?
+    var input: Pipe?
+    var onSample: ((Snapshot) -> Void)?
+    var onError: ((String) -> Void)?
+    var interval: Double = 1
+    var pid: Int { Int(process?.processIdentifier ?? -1) }
+
+    func setInterval(_ seconds: Double) {
+        interval = seconds
+        guard let process = process, process.isRunning, let handle = input?.fileHandleForWriting else { return }
+        try? handle.write(contentsOf: Data("interval \(seconds)\n".utf8))
+    }
+
+    func start() throws {
+        guard let script = Bundle.main.path(forResource: "mac-activity", ofType: "py") else {
+            throw NSError(domain: "MacActivity", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "The bundled collector is missing.",
+            ])
+        }
+        // /usr/bin/python3 is only a stub until the Xcode command line tools are installed, and
+        // running the stub pops up an installer, so use it only when the tools are present.
+        let toolsInstalled = FileManager.default.fileExists(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3")
+            || FileManager.default.fileExists(atPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/python3")
+        var candidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+        if toolsInstalled { candidates.append("/usr/bin/python3") }
+        guard let python = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw NSError(domain: "MacActivity", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Mac Activity needs Python 3 to collect its readings. Open Terminal, run \"xcode-select --install\", then reopen Mac Activity.",
+            ])
+        }
+        let process = Process()
+        let output = Pipe()
+        let errors = Pipe()
+        let input = Pipe()
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-u", script, "--json", "--interval", String(interval)]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = errors
+        var environment = ProcessInfo.processInfo.environment
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        process.environment = environment
+        try process.run()
+        self.process = process
+        self.input = input
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var buffer = Data()
+            let decoder = JSONDecoder()
+            var reportedDecodeError = false
+            while true {
+                let chunk = output.fileHandleForReading.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                while let end = buffer.firstIndex(of: 10) {
+                    let line = buffer[..<end]
+                    do {
+                        let snapshot = try decoder.decode(Snapshot.self, from: Data(line))
+                        DispatchQueue.main.async { self?.onSample?(snapshot) }
+                    } catch {
+                        if !reportedDecodeError {
+                            reportedDecodeError = true
+                            let message = "Could not read a collector sample: \(error)"
+                            DispatchQueue.main.async { self?.onError?(message) }
+                        }
+                    }
+                    buffer.removeSubrange(...end)
+                }
+            }
+            process.waitUntilExit()
+            let details = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            DispatchQueue.main.async {
+                if process.terminationStatus != 0 {
+                    self?.onError?(details.isEmpty ? "The collector stopped. Close and reopen Mac Activity." : String(details.suffix(600)))
+                }
+            }
+        }
+    }
+
+    func stop() {
+        onSample = nil
+        onError = nil
+        if process?.isRunning == true { process?.terminate() }
+    }
+}
+
+// MARK: - Dashboard
+
+final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 1180, height: 900),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        backing: .buffered, defer: false
+    )
+    let collector = Collector()
+    let preferences = UserDefaults.standard
+    let fontSlider = NSSlider(value: 16, minValue: 12, maxValue: 28, target: nil, action: nil)
+    let sizeLabel = label("16 pt", color: Palette.secondary)
+    let topToggle = NSButton(checkboxWithTitle: "Always on top", target: nil, action: nil)
+    let refreshChoices: [Double] = [0.5, 1, 2, 5, 10]
+    let refreshPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let opacitySlider = NSSlider(value: 1, minValue: 0.3, maxValue: 1, target: nil, action: nil)
+    let connection = label("Starting collector…", color: Palette.secondary)
+
+    let verdictTitle = label("Checking your Mac…")
+    let verdictDetail = WrapField(wrappingLabelWithString: "")
+    var verdictBox = NSView()
+
+    let memBig = label("—")
+    let memBar = LevelBar()
+    let swapBar = LevelBar()
+    let memLine1 = label("", color: Palette.secondary)
+    let memLine2 = label("", color: Palette.secondary)
+    let memLine3 = label("", color: Palette.secondary)
+    let cpuBig = label("—")
+    let cpuLine = label("", color: Palette.secondary)
+    let coreBars = CoreBars()
+    let coreCaption = label("", color: Palette.secondary)
+    let diskBig = label("—")
+    let diskLine1 = label("", color: Palette.secondary)
+    let diskLine2 = label("", color: Palette.secondary)
+    let netBig = label("—")
+    let netLine = label("", color: Palette.secondary)
+    let pingLine = label("", color: Palette.secondary)
+    var tileStatus: [String: NSTextField] = [:]
+    var tileBox: [String: NSView] = [:]
+
+    let memTable = MetricTable(
+        columns: [("App", 220), ("Procs", 56), ("In RAM", 88), ("Compressed", 112), ("Total", 88)],
+        rows: 8, accent: Palette.cyan)
+    let cpuTable = MetricTable(
+        columns: [("App", 220), ("Procs", 56), ("CPU", 80)], rows: 8, accent: Palette.purple)
+    let diskTable = MetricTable(
+        columns: [("App", 220), ("Procs", 56), ("Read MB/s", 110), ("Write MB/s", 110)],
+        rows: 6, accent: Palette.amber)
+    var memGroups: [ProcessGroup] = []
+    var cpuGroups: [ProcessGroup] = []
+    var diskGroups: [ProcessGroup] = []
+    var fixes: [ProcessGroup] = []
+    var windowServerGroup: ProcessGroup?
+    var fixButtons: [NSButton] = []
+    let fixRow = stack(.horizontal, spacing: 10)
+    let memberTable = MetricTable(
+        columns: [("Process", 250), ("PID", 80), ("In RAM", 100), ("Compressed", 130), ("CPU", 80), ("Running", 120)],
+        rows: 8, accent: Palette.cyan)
+    var memberPanel: NSPanel?
+    var memberGroup: ProcessGroup?
+
+    var captionFields: [NSTextField] = []
+    var bodyFields: [NSTextField] = []
+    var valueFields: [NSTextField] = []
+    var controlFields: [NSTextField] = []
+    var fontSize: CGFloat = 16
+    var refreshInterval: Double = 1
+    var received = false
+    var watchdog: Timer?
+    var sizeLabelWidth: NSLayoutConstraint!
+
+    var tables: [MetricTable] { [memTable, cpuTable, diskTable, memberTable] }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.applicationIconImage = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Mac Activity")
+        fontSize = CGFloat(preferences.double(forKey: "fontSize"))
+        if !(12...28).contains(fontSize) { fontSize = 16 }
+        let savedInterval = preferences.double(forKey: "refreshInterval")
+        refreshInterval = refreshChoices.contains(savedInterval) ? savedInterval : 1
+        collector.interval = refreshInterval
+        buildWindow()
+        collector.onSample = { [weak self] sample in self?.show(sample) }
+        collector.onError = { [weak self] error in
+            self?.connection.stringValue = error
+            self?.connection.textColor = Palette.red
+        }
+        do { try collector.start() }
+        catch {
+            connection.stringValue = error.localizedDescription
+            connection.textColor = Palette.red
+        }
+        watchdog = Timer.scheduledTimer(withTimeInterval: max(10, refreshInterval * 2 + 6), repeats: false) { [weak self] _ in
+            guard let self, !self.received else { return }
+            self.connection.stringValue = "Waiting for the collector…"
+            self.connection.textColor = Palette.amber
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        saveSnapshotIfRequested()
+    }
+
+    // Developer aid: MA_SNAPSHOT=/path.png renders the window to a file after a few seconds.
+    func saveSnapshotIfRequested() {
+        guard let path = ProcessInfo.processInfo.environment["MA_SNAPSHOT"] else { return }
+        let delay = Double(ProcessInfo.processInfo.environment["MA_SNAPSHOT_DELAY"] ?? "") ?? 9
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let view = self.window.contentView,
+                  let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                try? data.write(to: URL(fileURLWithPath: path))
+            }
+            if ProcessInfo.processInfo.environment["MA_SNAPSHOT_QUIT"] != nil { NSApp.terminate(nil) }
+        }
+    }
+
+    // MARK: Layout helpers
+
+    func caption(_ text: String) -> NSTextField {
+        let field = label(text, color: Palette.secondary)
+        captionFields.append(field)
+        return field
+    }
+
+    func body(_ field: NSTextField) -> NSTextField {
+        bodyFields.append(field)
+        return field
+    }
+
+    func value(_ field: NSTextField) -> NSTextField {
+        valueFields.append(field)
+        return field
+    }
+
+    func card(_ content: NSView, tile: Bool = false) -> NSView {
+        let box = NSView()
+        box.wantsLayer = true
+        box.layer?.backgroundColor = Palette.card.cgColor
+        box.layer?.cornerRadius = 12
+        box.layer?.borderWidth = 1.5
+        box.layer?.borderColor = NSColor.clear.cgColor
+        content.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -16),
+            content.topAnchor.constraint(equalTo: box.topAnchor, constant: 14),
+            content.bottomAnchor.constraint(lessThanOrEqualTo: box.bottomAnchor, constant: -14),
+        ])
+        let natural = box.heightAnchor.constraint(equalToConstant: 0)
+        natural.priority = .defaultLow
+        natural.isActive = true
+        return box
+    }
+
+    func section(_ title: String, hint: String, child: NSView) -> NSView {
+        let heading = caption(hint.isEmpty ? title : "\(title)   ·   \(hint)")
+        let content = stack(.vertical, spacing: 8)
+        content.addArrangedSubview(heading)
+        content.addArrangedSubview(child)
+        child.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        return content
+    }
+
+    func pair(_ views: [NSView], spacing: CGFloat = 14) -> NSStackView {
+        let row = stack(.horizontal, spacing: spacing)
+        row.distribution = .fillEqually
+        views.forEach { row.addArrangedSubview($0) }
+        return row
+    }
+
+    func tile(_ name: String, big: NSTextField, rows: [NSView]) -> NSView {
+        let heading = caption(name)
+        let status = label("", color: Palette.green)
+        captionFields.append(status)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let header = stack(.horizontal, spacing: 8)
+        for view in [heading, spacer, status] { header.addArrangedSubview(view) }
+        let content = stack(.vertical, spacing: 7)
+        content.addArrangedSubview(header)
+        content.addArrangedSubview(value(big))
+        for row in rows {
+            content.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        }
+        header.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        let box = card(content, tile: true)
+        tileStatus[name] = status
+        tileBox[name] = box
+        return box
+    }
+
+    func apply(_ level: Level, tile name: String) {
+        tileStatus[name]?.stringValue = "● \(level.word)"
+        tileStatus[name]?.textColor = level.color
+        tileBox[name]?.layer?.borderColor = level == .ok ? NSColor.clear.cgColor : level.color.withAlphaComponent(0.85).cgColor
+    }
+
+    // MARK: Window
+
+    func buildWindow() {
+        window.title = "Mac Activity"
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = Palette.background
+        window.minSize = NSSize(width: 820, height: 560)
+        window.setFrameAutosaveName("MacActivityDashboard")
+        let root = NSView()
+        root.wantsLayer = true
+        root.layer?.backgroundColor = Palette.background.cgColor
+        window.contentView = root
+
+        // Controls bar
+        fontSlider.doubleValue = Double(fontSize)
+        fontSlider.target = self
+        fontSlider.action = #selector(changeFont)
+        fontSlider.isContinuous = true
+        fontSlider.toolTip = "Adjust dashboard text from 12 to 28 points"
+        fontSlider.setAccessibilityLabel("Font size")
+        fontSlider.widthAnchor.constraint(equalToConstant: 130).isActive = true
+        topToggle.target = self
+        topToggle.action = #selector(changeTop)
+        topToggle.state = preferences.object(forKey: "alwaysOnTop") == nil || preferences.bool(forKey: "alwaysOnTop") ? .on : .off
+        setWindowLevel()
+        let textCaption = label("Text size")
+        let refreshCaption = label("Refresh")
+        let opacityCaption = label("Opacity")
+        controlFields += [textCaption, sizeLabel, refreshCaption, opacityCaption, connection]
+        refreshPopup.addItems(withTitles: refreshChoices.map { intervalTitle($0) })
+        refreshPopup.selectItem(at: refreshChoices.firstIndex(of: refreshInterval) ?? 1)
+        refreshPopup.target = self
+        refreshPopup.action = #selector(changeRefresh)
+        refreshPopup.toolTip = "How often the readings update. Slower refresh uses less CPU."
+        refreshPopup.setAccessibilityLabel("Refresh interval")
+        let savedOpacity = preferences.double(forKey: "opacity")
+        opacitySlider.doubleValue = (0.3...1).contains(savedOpacity) ? savedOpacity : 1
+        opacitySlider.target = self
+        opacitySlider.action = #selector(changeOpacity)
+        opacitySlider.isContinuous = true
+        opacitySlider.toolTip = "Window opacity from 30% to 100%"
+        opacitySlider.setAccessibilityLabel("Window opacity")
+        opacitySlider.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        window.alphaValue = CGFloat(opacitySlider.doubleValue)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let controls = stack(.horizontal, spacing: 10)
+        let controlViews: [NSView] = [textCaption, fontSlider, sizeLabel, refreshCaption, refreshPopup,
+                                      opacityCaption, opacitySlider, topToggle, spacer, connection]
+        for view in controlViews { controls.addArrangedSubview(view) }
+        sizeLabelWidth = sizeLabel.widthAnchor.constraint(equalToConstant: 56)
+        sizeLabelWidth.isActive = true
+        connection.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        // Scrolling body
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let document = FlippedView()
+        scroll.documentView = document
+        document.translatesAutoresizingMaskIntoConstraints = false
+        let bodyStack = stack(.vertical, spacing: 14)
+        fill(bodyStack, in: document, padding: 16)
+        document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
+
+        // 1. Verdict
+        let verdictContent = stack(.vertical, spacing: 6)
+        verdictContent.addArrangedSubview(verdictTitle)
+        verdictDetail.isEditable = false
+        verdictDetail.isSelectable = true
+        verdictDetail.isBordered = false
+        verdictDetail.drawsBackground = false
+        verdictDetail.textColor = Palette.text
+        verdictDetail.lineBreakMode = .byWordWrapping
+        verdictDetail.maximumNumberOfLines = 5
+        verdictContent.addArrangedSubview(verdictDetail)
+        verdictDetail.widthAnchor.constraint(equalTo: verdictContent.widthAnchor).isActive = true
+        for index in 0..<4 {
+            let button = NSButton(title: "", target: self, action: #selector(fixClicked(_:)))
+            button.bezelStyle = .rounded
+            button.controlSize = .large
+            button.tag = index
+            button.isHidden = true
+            fixButtons.append(button)
+            fixRow.addArrangedSubview(button)
+        }
+        fixRow.isHidden = true
+        verdictContent.setCustomSpacing(14, after: verdictDetail)
+        verdictContent.addArrangedSubview(fixRow)
+        verdictBox = card(verdictContent)
+        bodyStack.addArrangedSubview(verdictBox)
+        verdictBox.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+
+        // 2. Health tiles, in priority order
+        memBar.heightAnchor.constraint(equalToConstant: 10).isActive = true
+        swapBar.heightAnchor.constraint(equalToConstant: 10).isActive = true
+        let memoryTile = tile("MEMORY", big: memBig, rows: [
+            memBar, body(memLine1), swapBar, body(memLine2), body(memLine3),
+        ])
+        let cpuTile = tile("CPU", big: cpuBig, rows: [body(cpuLine), coreBars, coreCaptionRow()])
+        let diskTile = tile("DISK", big: diskBig, rows: [body(diskLine1), body(diskLine2)])
+        let netTile = tile("NETWORK", big: netBig, rows: [body(netLine), body(pingLine)])
+        let tiles = pair([memoryTile, cpuTile, diskTile, netTile])
+        tiles.alignment = .top
+        for box in [cpuTile, diskTile, netTile] {
+            box.heightAnchor.constraint(equalTo: memoryTile.heightAnchor).isActive = true
+        }
+        bodyStack.addArrangedSubview(tiles)
+        tiles.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+
+        // 3. Biggest offenders
+        memTable.onClick = { [weak self] row in
+            guard let self, row < self.memGroups.count else { return }
+            self.promptAction(for: self.memGroups[row])
+        }
+        cpuTable.onClick = { [weak self] row in
+            guard let self, row < self.cpuGroups.count else { return }
+            self.promptAction(for: self.cpuGroups[row])
+        }
+        diskTable.onClick = { [weak self] row in
+            guard let self, row < self.diskGroups.count else { return }
+            self.promptAction(for: self.diskGroups[row])
+        }
+        let memorySection = section("MEMORY · BIGGEST APPS", hint: "click a row to quit it", child: memTable.scroll)
+        let cpuSection = section("CPU · BUSIEST APPS", hint: "100% = one core", child: cpuTable.scroll)
+        let offenders = pair([memorySection, cpuSection])
+        offenders.distribution = .fill
+        memorySection.widthAnchor.constraint(equalTo: cpuSection.widthAnchor, multiplier: 1.5).isActive = true
+        offenders.alignment = .top
+        bodyStack.addArrangedSubview(offenders)
+        offenders.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+
+        // 4. Disk and a short legend
+        let legend = WrapField(wrappingLabelWithString:
+            "In RAM: memory the app holds right now.\n"
+            + "Compressed: memory macOS squeezed or swapped out because RAM ran short. A large number here, "
+            + "plus swap in use, is what makes everything stall.\n"
+            + "(sys): owned by macOS. Clicking it explains the fix, and offers a password protected force quit where that is safe.")
+        legend.isEditable = false
+        legend.isBordered = false
+        legend.drawsBackground = false
+        legend.textColor = Palette.secondary
+        legend.lineBreakMode = .byWordWrapping
+        legend.maximumNumberOfLines = 0
+        captionFields.append(legend)
+        let legendCard = card(legend)
+        legend.widthAnchor.constraint(equalTo: legendCard.widthAnchor, constant: -32).isActive = true
+        let lower = pair([
+            section("DISK · MOST ACTIVE", hint: "click a row to quit it", child: diskTable.scroll),
+            section("HOW TO READ THIS", hint: "", child: legendCard),
+        ])
+        lower.alignment = .top
+        bodyStack.addArrangedSubview(lower)
+        lower.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+
+        for view in [controls, scroll] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            controls.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            controls.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            controls.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: controls.bottomAnchor, constant: 8),
+            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+        applyFonts()
+        if !window.setFrameUsingName("MacActivityDashboard"), let area = NSScreen.main?.visibleFrame {
+            let width = min(1240, area.width - 40)
+            let height = min(940, area.height - 40)
+            window.setFrame(NSRect(x: area.midX - width / 2, y: area.midY - height / 2,
+                                   width: width, height: height), display: false)
+        }
+        buildMenu()
+    }
+
+    func coreCaptionRow() -> NSView {
+        captionFields.append(coreCaption)
+        return coreCaption
+    }
+
+    func buildMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit Mac Activity", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+        let windowItem = NSMenuItem()
+        windowItem.title = "Window"
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = windowMenu
+        main.addItem(windowItem)
+        NSApp.mainMenu = main
+        NSApp.windowsMenu = windowMenu
+    }
+
+    func applyFonts() {
+        let small = max(12, fontSize - 2)
+        captionFields.forEach { $0.font = .systemFont(ofSize: small, weight: .semibold) }
+        bodyFields.forEach { $0.font = .monospacedSystemFont(ofSize: max(12, fontSize - 1), weight: .regular) }
+        valueFields.forEach { $0.font = .monospacedDigitSystemFont(ofSize: fontSize + 6, weight: .semibold) }
+        controlFields.forEach { $0.font = .systemFont(ofSize: small) }
+        verdictTitle.font = .systemFont(ofSize: fontSize + 6, weight: .bold)
+        verdictDetail.font = .systemFont(ofSize: fontSize, weight: .regular)
+        tables.forEach { $0.resize(fontSize) }
+        topToggle.font = .systemFont(ofSize: small)
+        refreshPopup.font = .systemFont(ofSize: small)
+        fixButtons.forEach { $0.font = .systemFont(ofSize: small, weight: .semibold) }
+        coreBars.barHeight = max(26, fontSize * 1.5)
+        sizeLabel.stringValue = "\(Int(fontSize)) pt"
+        sizeLabelWidth?.constant = fontSize * 3.4
+        window.minSize = NSSize(width: 820, height: 560)
+    }
+
+    // MARK: Controls
+
+    func intervalTitle(_ seconds: Double) -> String {
+        seconds < 1 ? "\(seconds) s" : "\(Int(seconds)) s"
+    }
+
+    @objc func changeFont() {
+        fontSize = CGFloat(fontSlider.doubleValue.rounded())
+        preferences.set(Double(fontSize), forKey: "fontSize")
+        applyFonts()
+    }
+
+    @objc func changeRefresh() {
+        let index = min(max(0, refreshPopup.indexOfSelectedItem), refreshChoices.count - 1)
+        refreshInterval = refreshChoices[index]
+        preferences.set(refreshInterval, forKey: "refreshInterval")
+        collector.setInterval(refreshInterval)
+    }
+
+    @objc func changeOpacity() {
+        preferences.set(opacitySlider.doubleValue, forKey: "opacity")
+        window.alphaValue = CGFloat(opacitySlider.doubleValue)
+    }
+
+    @objc func changeTop() {
+        preferences.set(topToggle.state == .on, forKey: "alwaysOnTop")
+        setWindowLevel()
+    }
+
+    func setWindowLevel() {
+        window.level = topToggle.state == .on ? .floating : .normal
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    }
+
+    // MARK: Live data
+
+    func levelFor(_ snapshot: Snapshot, _ key: String) -> Level {
+        Level(rawValue: snapshot.levels[key] ?? "ok") ?? .ok
+    }
+
+    func show(_ snapshot: Snapshot) {
+        received = true
+        connection.stringValue = "Live · \(intervalTitle(refreshInterval))" + (snapshot.topAvailable ? "" : " · system apps loading")
+        connection.textColor = Palette.green
+
+        let verdict = Level(rawValue: snapshot.verdict.level) ?? .ok
+        verdictTitle.stringValue = snapshot.verdict.title
+        verdictTitle.textColor = verdict.color
+        verdictDetail.stringValue = snapshot.verdict.detail
+        verdictDetail.preferredMaxLayoutWidth = max(200, verdictBox.bounds.width - 32)
+        verdictDetail.invalidateIntrinsicContentSize()
+        verdictBox.layer?.backgroundColor = verdict == .ok
+            ? Palette.card.cgColor : verdict.color.withAlphaComponent(0.13).cgColor
+        verdictBox.layer?.borderColor = verdict == .ok
+            ? NSColor.clear.cgColor : verdict.color.withAlphaComponent(0.85).cgColor
+
+        fixes = Array(snapshot.fixes.prefix(3))
+        windowServerGroup = (snapshot.memTop + snapshot.cpuTop).first { $0.name == "WindowServer" }
+        for (index, button) in fixButtons.enumerated() {
+            if index < fixes.count {
+                button.title = "Quit \(fixes[index].name)  ·  frees \(memText(fixes[index].frees ?? fixes[index].total))"
+                button.isHidden = false
+            } else if index == 3, let server = windowServerGroup, server.total >= 3000 || server.cpu >= 60 {
+                button.title = "Reset screen drawing  ·  WindowServer \(memText(server.total))"
+                button.isHidden = false
+            } else {
+                button.isHidden = true
+            }
+        }
+        fixRow.isHidden = fixButtons.allSatisfy { $0.isHidden }
+
+        let system = snapshot.system
+        let memoryLevel = levelFor(snapshot, "memory")
+        memBig.stringValue = "\(memText(system.used)) / \(memText(system.memTotal))"
+        memBar.fraction = system.memTotal > 0 ? CGFloat(system.used / system.memTotal) : 0
+        memBar.color = memoryLevel.color
+        let swapRatio = system.memTotal > 0 ? system.swapUsed / system.memTotal : 0
+        swapBar.fraction = CGFloat(min(1, swapRatio))
+        swapBar.color = swapRatio >= 0.5 ? Palette.red : swapRatio >= 0.15 ? Palette.amber : Palette.green
+        memLine1.stringValue = "Swap \(memText(system.swapUsed)) · \(num(system.swapRate, 0)) MB/s"
+        memLine2.stringValue = "App \(memText(system.app)) · Wired \(memText(system.wired))"
+        memLine3.stringValue = "Compressed \(memText(system.compressed))"
+        apply(memoryLevel, tile: "MEMORY")
+
+        cpuBig.stringValue = "\(num(system.cpu, 0))% busy"
+        cpuLine.stringValue = "Load \(num(system.load1, 0)) · \(system.cores) cores"
+        coreBars.values = system.perCore
+        let performance = max(0, system.cores - system.efficiencyCores)
+        coreCaption.stringValue = system.efficiencyCores > 0
+            ? "\(system.efficiencyCores) efficiency + \(performance) performance cores"
+            : "\(system.cores) cores"
+        apply(levelFor(snapshot, "cpu"), tile: "CPU")
+
+        diskBig.stringValue = "Read \(num(snapshot.disk?.read, 1))"
+        diskLine1.stringValue = "Write \(num(snapshot.disk?.write, 1)) MB/s"
+        diskLine2.stringValue = snapshot.diskTop.first.map { "Busiest: \($0.name)" } ?? "Nothing busy"
+        apply(levelFor(snapshot, "disk"), tile: "DISK")
+
+        netBig.stringValue = "↓\(num(snapshot.down, 1)) ↑\(num(snapshot.up, 1))"
+        netLine.stringValue = "Mbps · \(snapshot.interface)"
+        let pings = snapshot.pings.map { ping -> String in
+            if let ms = ping.ms { return "\(Int(ms)) ms" }
+            return ping.ok == false ? "lost" : "…"
+        }
+        pingLine.stringValue = "Ping " + pings.joined(separator: " · ")
+        pingLine.textColor = snapshot.pings.contains { $0.ok == false } ? Palette.red : Palette.secondary
+        apply(levelFor(snapshot, "network"), tile: "NETWORK")
+
+        memGroups = Array(snapshot.memTop.prefix(8))
+        cpuGroups = Array(snapshot.cpuTop.prefix(8))
+        diskGroups = Array(snapshot.diskTop.prefix(6))
+        let topMemory = max(1, memGroups.map { $0.total }.max() ?? 1)
+        memTable.set(memGroups.map {
+            [displayName($0), procs($0), memText($0.ram), memText($0.cmprs), memText($0.total)]
+        }, fractions: memGroups.map { CGFloat($0.total / topMemory) })
+        let topCPU = max(100, cpuGroups.map { $0.cpu }.max() ?? 100)
+        cpuTable.set(cpuGroups.map { [displayName($0), procs($0), "\(num($0.cpu, 0))%"] },
+                     fractions: cpuGroups.map { CGFloat($0.cpu / topCPU) })
+        let topDisk = max(1, diskGroups.map { $0.io }.max() ?? 1)
+        diskTable.set(diskGroups.map { [displayName($0), procs($0), num($0.read, 2), num($0.write, 2)] },
+                      fractions: diskGroups.map { CGFloat($0.io / topDisk) })
+        if memberPanel?.isVisible == true, let name = memberGroup?.name,
+           let fresh = (snapshot.memTop + snapshot.cpuTop + snapshot.diskTop + snapshot.fixes)
+               .first(where: { $0.name == name && $0.members != nil }) {
+            memberGroup = fresh
+            refreshMembers()
+        }
+    }
+
+    @objc func fixClicked(_ sender: NSButton) {
+        if sender.tag == 3 {
+            if let server = windowServerGroup { promptAction(for: server) }
+        } else if sender.tag < fixes.count {
+            promptAction(for: fixes[sender.tag])
+        }
+    }
+
+    func displayName(_ group: ProcessGroup) -> String {
+        if group.name == "Virtual Machine host", let owner = group.owner { return "\(owner)'s VM" }
+        return group.hidden ? "\(group.name) (sys)" : group.name
+    }
+
+    func procs(_ group: ProcessGroup) -> String {
+        group.count > 1 ? "×\(group.count)" : ""
+    }
+
+    // MARK: Quit and force quit
+
+    func isProtected(_ name: String) -> Bool {
+        ["kernel_task", "launchd", "WindowServer", "loginwindow"].contains(name)
+    }
+
+    // Plain language: what this is and exactly what to do about it.
+    func knowledge(for group: ProcessGroup) -> String? {
+        let name = group.name
+        let owner = group.owner
+        switch name {
+        case "Virtual Machine host":
+            guard let owner else {
+                return "A virtual machine started through Apple's Virtualization framework by an app such as Docker or UTM. Quit the app that owns it to release the memory."
+            }
+            if owner == "Claude" {
+                return "This is the Linux virtual machine the Claude desktop app runs for Cowork. It is stored in Claude's Application Support folder as claudevm. It keeps running, and keeps its memory, for as long as the Claude app is open, even when you are not using Cowork. Quitting Claude releases all of it and ends any Cowork session."
+            }
+            return "A virtual machine that \(owner) started. Quitting \(owner) releases it."
+        case "WindowServer":
+            return "WindowServer draws everything on your screen. When it grows this large and busy, clicks pause and the spinning wheel appears. macOS does not allow it to be force quit. Logging out and back in resets it completely, and closing windows and apps that draw a lot (Word, Excel, browsers, video calls) lowers its load."
+        case "ChatGPT":
+            return "The ChatGPT desktop app. Its Codex features run as many separate helper processes, which is why there are so many. If you are not using it right now, quit it to free this memory. Reopening is quick."
+        case "claude":
+            var text = "Claude Code terminal sessions, one process per open session. Idle sessions keep their memory for as long as they stay open. Use Show Each Process to pick by age and quit the old ones. This includes any session you are using right now."
+            if let owner { text += " They run inside \(owner), so quitting \(owner) ends all of them." }
+            return text
+        case "Claude":
+            return "The Claude desktop app and its helper processes. Quitting it also stops its virtual machine."
+        case "Microsoft Word", "Microsoft Excel", "Microsoft PowerPoint", "Microsoft Outlook":
+            return "Office apps keep large caches in memory. Save your documents first, then quit it and reopen it when needed."
+        case "Slack":
+            return "Slack runs a helper process for each window and workspace. Quitting and reopening it usually gives back a good part of this memory."
+        case "OneDrive":
+            return "The OneDrive sync client. Quitting pauses syncing until you open it again."
+        case "Microsoft Defender":
+            return "Security software, likely managed by your company. Quitting it may be blocked or reported to IT. Leave it alone unless IT says otherwise."
+        case "epsext":
+            return "Looks like an endpoint security extension, usually managed by IT. Leave it alone unless IT says otherwise."
+        case "searchpartyuseragent":
+            return "Part of Find My's network of nearby devices. It sometimes spins at a full CPU core for hours. Force quitting it is safe, and macOS starts it again only when needed."
+        case "syspolicyd":
+            return "macOS security checks (Gatekeeper and notarization). High CPU usually follows many apps launching or a scan. It restarts itself."
+        case "PeerPaymentMessagesExtension":
+            return "The Apple Pay in Messages extension. It only runs on demand, so force quitting it is safe."
+        default:
+            break
+        }
+        if name.hasPrefix("mdworker") || name == "mds" || name == "mds_stores" {
+            return "Spotlight indexing. It is safe to stop, and macOS restarts it later."
+        }
+        if name == "Finder" || name == "Dock" {
+            return "macOS restarts this automatically within a second or two."
+        }
+        if name.hasSuffix("(Renderer)"), let owner {
+            return "One window or page of \(owner) being drawn. Force quitting just this one usually leaves the rest of \(owner) running and shows a reload message."
+        }
+        return nil
+    }
+
+    func describe(_ group: ProcessGroup) -> String {
+        var parts: [String] = []
+        if let text = knowledge(for: group) {
+            parts.append(text)
+        } else if let owner = group.owner {
+            parts.append("Part of \(owner), the app that started it.")
+        }
+        if let reason = group.reason { parts.append(reason) }
+        var usage = "Using \(memText(group.total)): \(memText(group.ram)) in memory plus \(memText(group.cmprs)) compressed or swapped out. CPU \(num(group.cpu, 0))%."
+        if let up = group.up { usage += " Running for \(durationText(up))." }
+        parts.append(usage)
+        if group.count > 1, let members = group.members, !members.isEmpty {
+            let biggest = members.prefix(3).map { "\($0.name) \(memText($0.ram + $0.cmprs))" }.joined(separator: ", ")
+            parts.append("\(group.count) processes. Biggest: \(biggest).")
+        }
+        parts.append(group.hidden
+            ? "macOS owns this process, so it cannot be quit without your password. Most system processes restart on their own."
+            : "Quit Gracefully asks it to close, like Command Q, so it can save first. Force Quit ends it immediately and unsaved work is lost.")
+        if let path = group.path { parts.append(path) }
+        return parts.joined(separator: "\n\n")
+    }
+
+    func info(_ title: String, _ text: String, on host: NSWindow? = nil) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: "OK")
+        alert.beginSheetModal(for: host ?? window)
+    }
+
+    func promptAction(for group: ProcessGroup, on hostWindow: NSWindow? = nil) {
+        let host = hostWindow ?? window
+        let ownPIDs: Set<Int> = [Int(ProcessInfo.processInfo.processIdentifier), collector.pid]
+        let candidates = group.pids.filter { !ownPIDs.contains($0) }
+        if candidates.isEmpty {
+            info("That is this dashboard", "Mac Activity cannot quit itself from here. Use Command Q.", on: host)
+            return
+        }
+        let targets = candidates.filter { $0 > 1 }
+        if targets.isEmpty || ["kernel_task", "launchd"].contains(group.name) {
+            info("\(group.name) is macOS itself",
+                 "It cannot be quit. High kernel_task use usually points to heat or memory pressure, so freeing memory is the cure.",
+                 on: host)
+            return
+        }
+        let ownerTargets = (group.ownerPids ?? []).filter { !ownPIDs.contains($0) && $0 > 1 }
+        var actions: [(title: String, destructive: Bool, run: () -> Void)] = []
+        if group.hidden {
+            if !isProtected(group.name) {
+                actions.append(("Force Quit (asks for your password)…", true, { [weak self] in
+                    self?.adminKill(targets, name: group.name, on: host)
+                }))
+            }
+            if group.name == "WindowServer" {
+                actions.append(("Log Out to Reset It…", false, { [weak self] in self?.logOut(on: host) }))
+            }
+        } else {
+            actions.append(("Quit \(group.name) Gracefully", false, { [weak self] in
+                self?.terminate(targets, force: false, name: group.name, on: host)
+            }))
+            actions.append(("Force Quit \(group.name)", true, { [weak self] in
+                self?.terminate(targets, force: true, name: group.name, on: host)
+            }))
+            if let owner = group.owner, !ownerTargets.isEmpty {
+                actions.append(("Quit \(owner) Instead", false, { [weak self] in
+                    self?.terminate(ownerTargets, force: false, name: owner, on: host)
+                }))
+                actions.append(("Force Quit \(owner)", true, { [weak self] in
+                    self?.terminate(ownerTargets, force: true, name: owner, on: host)
+                }))
+            }
+        }
+        if group.count > 1, group.members?.isEmpty == false {
+            actions.append(("Show Each Process…", false, { [weak self] in self?.showMembers(group) }))
+        }
+        actions.append(("Cancel", false, {}))
+
+        let alert = NSAlert()
+        alert.alertStyle = group.hidden ? .informational : .warning
+        alert.messageText = group.hidden ? "\(group.name) belongs to macOS" : "Quit \(group.name)?"
+        alert.informativeText = describe(group)
+        for action in actions {
+            alert.addButton(withTitle: action.title).hasDestructiveAction = action.destructive
+        }
+        alert.beginSheetModal(for: host) { response in
+            let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+            if index >= 0 && index < actions.count { actions[index].run() }
+        }
+    }
+
+    func terminate(_ pids: [Int], force: Bool, name: String, on host: NSWindow?) {
+        var denied = 0
+        for pid in pids {
+            if !force, let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
+                app.terminate()
+                continue
+            }
+            if kill(pid_t(pid), force ? SIGKILL : SIGTERM) != 0 && errno != ESRCH { denied += 1 }
+        }
+        if denied > 0 {
+            info("Could not quit everything",
+                 "\(denied) of \(pids.count) processes in \(name) belong to another user or to macOS, so they were left running.",
+                 on: host)
+        }
+    }
+
+    func adminKill(_ pids: [Int], name: String, on host: NSWindow?) {
+        let list = pids.map(String.init).joined(separator: " ")
+        var error: NSDictionary?
+        NSAppleScript(source: "do shell script \"/bin/kill -9 \(list)\" with administrator privileges")?
+            .executeAndReturnError(&error)
+        if let error, (error[NSAppleScript.errorNumber] as? Int) != -128 {
+            info("Could not quit \(name)",
+                 "macOS refused: \(error[NSAppleScript.errorMessage] ?? "unknown error"). Some security software is protected and cannot be ended this way.",
+                 on: host)
+        }
+    }
+
+    func logOut(on host: NSWindow?) {
+        var error: NSDictionary?
+        NSAppleScript(source: "tell application \"System Events\" to log out")?.executeAndReturnError(&error)
+        if let error {
+            info("Could not start the log out",
+                 "macOS did not allow it (\(error[NSAppleScript.errorMessage] ?? "unknown error")). Use the Apple menu, then Log Out.",
+                 on: host)
+        }
+    }
+
+    // MARK: Each process in an app
+
+    func singleProcess(_ member: Member, of group: ProcessGroup) -> ProcessGroup {
+        ProcessGroup(name: member.name, count: 1, pids: [member.pid], main: member.pid,
+                     ram: member.ram, cmprs: member.cmprs, cpu: member.cpu, read: 0, write: 0,
+                     hidden: group.hidden, total: member.ram + member.cmprs, io: 0,
+                     owner: group.name, ownerPids: group.pids, path: nil, up: member.up)
+    }
+
+    func refreshMembers() {
+        guard let group = memberGroup, let members = group.members else { return }
+        let biggest = max(1, members.map { $0.ram + $0.cmprs }.max() ?? 1)
+        memberTable.set(members.map {
+            [$0.name, String($0.pid), memText($0.ram), memText($0.cmprs), "\(num($0.cpu, 0))%", durationText($0.up)]
+        }, fractions: members.map { CGFloat(($0.ram + $0.cmprs) / biggest) })
+    }
+
+    func showMembers(_ group: ProcessGroup) {
+        memberGroup = group
+        if memberPanel == nil {
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 940, height: 420),
+                                styleMask: [.titled, .closable, .resizable, .utilityWindow],
+                                backing: .buffered, defer: false)
+            panel.appearance = NSAppearance(named: .darkAqua)
+            panel.backgroundColor = Palette.background
+            panel.isReleasedWhenClosed = false
+            panel.level = .floating
+            let content = NSView()
+            content.wantsLayer = true
+            content.layer?.backgroundColor = Palette.background.cgColor
+            let hint = caption("Click a process to quit just that one. Oldest and biggest are the best candidates.")
+            let column = stack(.vertical, spacing: 10)
+            column.addArrangedSubview(hint)
+            column.addArrangedSubview(memberTable.scroll)
+            memberTable.scroll.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+            fill(column, in: content, padding: 16)
+            panel.contentView = content
+            memberTable.onClick = { [weak self] row in
+                guard let self, let group = self.memberGroup, let members = group.members, row < members.count else { return }
+                self.promptAction(for: self.singleProcess(members[row], of: group), on: self.memberPanel)
+            }
+            memberPanel = panel
+            applyFonts()
+        }
+        refreshMembers()
+        memberPanel?.title = "\(group.name): each process"
+        let rowHeight = ceil(fontSize * 1.55) + 3
+        memberPanel?.setContentSize(NSSize(width: max(900, fontSize * 48),
+                                           height: rowHeight * 8 + fontSize + 16 + 60))
+        memberPanel?.center()
+        memberPanel?.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: App lifecycle
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationWillTerminate(_ notification: Notification) {
+        watchdog?.invalidate()
+        collector.stop()
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        window.makeKeyAndOrderFront(nil)
+        return true
+    }
+}
+
+signal(SIGPIPE, SIG_IGN)
+let application = NSApplication.shared
+let dashboard = Dashboard()
+application.delegate = dashboard
+application.run()
