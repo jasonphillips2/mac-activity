@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SQLite3
 
 // Mac Activity: a floating triage dashboard. The Python collector streams JSON samples;
 // this window shows what is slowing the Mac down, in priority order, and can quit offenders.
@@ -227,6 +228,12 @@ struct PingInfo: Decodable {
     let ok: Bool?
     let ms: Double?
 }
+struct Tracked: Decodable {
+    let name: String
+    let total: Double
+    let main: Int
+    let pids: [Int]
+}
 struct Snapshot: Decodable {
     let system: SystemInfo
     let levels: [String: String]
@@ -241,6 +248,9 @@ struct Snapshot: Decodable {
     let disk: DiskRates?
     let topAvailable: Bool
     let pings: [PingInfo]
+    let boot: Double?
+    let windowServerStart: Double?
+    let tracked: [Tracked]?
 }
 
 // MARK: - Tables
@@ -431,6 +441,299 @@ final class Collector {
     }
 }
 
+// MARK: - Memory history (local SQLite, one row per app per minute)
+
+enum HistoryRange: Int, CaseIterable {
+    case hour, day, week, month, quarter, year
+    var title: String { ["1 Hour", "24 Hours", "7 Days", "30 Days", "90 Days", "1 Year"][rawValue] }
+    var seconds: TimeInterval {
+        let days: [Double] = [1.0 / 24, 1, 7, 30, 90, 365]
+        return days[rawValue] * 86400
+    }
+    /// Width of one plotted point, in seconds.
+    var bucket: Int64 { [60, 600, 3600, 21600, 86400, 86400][rawValue] }
+    /// Short ranges come from the per-minute table, long ones from the hourly roll-up.
+    var usesRaw: Bool { self == .hour || self == .day }
+}
+
+struct HistoryPoint {
+    let time: TimeInterval
+    let avg: Double
+    let peak: Double
+}
+
+final class MemoryHistory {
+    static let systemKey = "Whole Mac"
+    static let sampleSeconds: TimeInterval = 60
+    private var db: OpaquePointer?
+    private var lastWrite: TimeInterval = 0
+    private var lastPrune: TimeInterval = 0
+    private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    init() {
+        var path = ProcessInfo.processInfo.environment["MA_HISTORY_DB"]
+        if path == nil {
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Mac Activity")
+            try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+            path = base.appendingPathComponent("history.sqlite").path
+        }
+        guard let path, sqlite3_open(path, &db) == SQLITE_OK else { db = nil; return }
+        run("PRAGMA journal_mode=WAL")
+        run("CREATE TABLE IF NOT EXISTS raw(ts INTEGER NOT NULL, app TEXT NOT NULL, mb REAL NOT NULL)")
+        run("CREATE INDEX IF NOT EXISTS raw_app_ts ON raw(app, ts)")
+        run("CREATE TABLE IF NOT EXISTS hourly(hour INTEGER NOT NULL, app TEXT NOT NULL, sum REAL NOT NULL, "
+            + "n INTEGER NOT NULL, peak REAL NOT NULL, PRIMARY KEY(hour, app))")
+    }
+
+    deinit { sqlite3_close(db) }
+
+    @discardableResult
+    private func run(_ sql: String) -> Bool { sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK }
+
+    /// Stores one sample per app, at most once a minute. Returns true when it wrote.
+    @discardableResult
+    func record(_ samples: [(name: String, mb: Double)], now: Date = Date()) -> Bool {
+        let stamp = now.timeIntervalSince1970
+        guard db != nil, !samples.isEmpty, stamp - lastWrite >= MemoryHistory.sampleSeconds else { return false }
+        lastWrite = stamp
+        let ts = Int64(stamp), hour = ts / 3600 * 3600
+        var insert: OpaquePointer?, upsert: OpaquePointer?
+        defer { sqlite3_finalize(insert); sqlite3_finalize(upsert) }
+        guard sqlite3_prepare_v2(db, "INSERT INTO raw(ts, app, mb) VALUES(?1, ?2, ?3)", -1, &insert, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(db, "INSERT INTO hourly(hour, app, sum, n, peak) VALUES(?1, ?2, ?3, 1, ?3) "
+                + "ON CONFLICT(hour, app) DO UPDATE SET sum = sum + excluded.sum, n = n + 1, "
+                + "peak = MAX(peak, excluded.peak)", -1, &upsert, nil) == SQLITE_OK else { return false }
+        run("BEGIN")
+        for sample in samples {
+            for (statement, stampValue) in [(insert, ts), (upsert, hour)] {
+                sqlite3_reset(statement)
+                sqlite3_bind_int64(statement, 1, stampValue)
+                sqlite3_bind_text(statement, 2, sample.name, -1, transient)
+                sqlite3_bind_double(statement, 3, sample.mb)
+                sqlite3_step(statement)
+            }
+        }
+        run("COMMIT")
+        if stamp - lastPrune > 3600 {
+            lastPrune = stamp
+            run("DELETE FROM raw WHERE ts < \(ts - 48 * 3600)")
+            run("DELETE FROM hourly WHERE hour < \(ts - 400 * 86400)")
+        }
+        return true
+    }
+
+    func hasData(app: String) -> Bool {
+        guard let db else { return false }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM hourly WHERE app = ?1 LIMIT 1", -1, &statement, nil) == SQLITE_OK else { return false }
+        sqlite3_bind_text(statement, 1, app, -1, transient)
+        return sqlite3_step(statement) == SQLITE_ROW
+    }
+
+    func series(app: String, range: HistoryRange, now: Date = Date()) -> [HistoryPoint] {
+        query(app: app, raw: range.usesRaw, bucket: range.bucket, seconds: range.seconds, now: now)
+    }
+
+    private func query(app: String, raw: Bool, bucket: Int64, seconds: TimeInterval, now: Date) -> [HistoryPoint] {
+        guard let db else { return [] }
+        let sql = raw
+            ? "SELECT (ts / ?1) * ?1, AVG(mb), MAX(mb) FROM raw WHERE app = ?2 AND ts >= ?3 GROUP BY 1 ORDER BY 1"
+            : "SELECT (hour / ?1) * ?1, SUM(sum) / SUM(n), MAX(peak) FROM hourly WHERE app = ?2 AND hour >= ?3 GROUP BY 1 ORDER BY 1"
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+        sqlite3_bind_int64(statement, 1, bucket)
+        sqlite3_bind_text(statement, 2, app, -1, transient)
+        sqlite3_bind_int64(statement, 3, Int64(now.timeIntervalSince1970 - seconds))
+        var points: [HistoryPoint] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            points.append(HistoryPoint(time: TimeInterval(sqlite3_column_int64(statement, 0)),
+                                       avg: sqlite3_column_double(statement, 1),
+                                       peak: sqlite3_column_double(statement, 2)))
+        }
+        return points
+    }
+
+    /// How fast an app's memory has been climbing over the last day, ignoring anything before its
+    /// most recent restart (a sharp drop). Needs at least six hours of readings.
+    func growth(app: String, now: Date = Date()) -> (perHour: Double, rise: Double, start: Double, hours: Double)? {
+        var points = query(app: app, raw: false, bucket: 3600, seconds: 86400, now: now)
+        if points.count > 1,
+           let cut = (1..<points.count).last(where: { points[$0].avg < points[$0 - 1].avg * 0.6 }) {
+            points = Array(points[cut...])
+        }
+        guard points.count >= 6 else { return nil }
+        let xs = points.map { ($0.time - points[0].time) / 3600 }
+        let ys = points.map { $0.avg }
+        let meanX = xs.reduce(0, +) / Double(xs.count), meanY = ys.reduce(0, +) / Double(ys.count)
+        let spread = xs.reduce(0) { $0 + ($1 - meanX) * ($1 - meanX) }
+        guard spread > 0 else { return nil }
+        let slope = zip(xs, ys).reduce(0) { $0 + ($1.0 - meanX) * ($1.1 - meanY) } / spread
+        let span = xs[xs.count - 1]
+        return (slope, slope * span, ys[0], span)
+    }
+}
+
+final class HistoryChart: NSView {
+    var points: [HistoryPoint] = [] { didSet { hoverIndex = nil; needsDisplay = true } }
+    var range: HistoryRange = .day
+    var windowEnd = Date().timeIntervalSince1970
+    private var hoverIndex: Int?
+    private let margin = NSEdgeInsets(top: 14, left: 78, bottom: 32, right: 18)
+    override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var plot: NSRect {
+        NSRect(x: margin.left, y: margin.top,
+               width: max(10, bounds.width - margin.left - margin.right),
+               height: max(10, bounds.height - margin.top - margin.bottom))
+    }
+    private var top: Double {
+        let peak = max(points.map { $0.peak }.max() ?? 1, 1)
+        let magnitude = pow(10, floor(log10(peak)))
+        return [1.0, 2, 2.5, 5, 10].map { $0 * magnitude }.first { $0 >= peak * 1.05 } ?? peak
+    }
+    private func xPosition(_ time: TimeInterval) -> CGFloat {
+        let frame = plot
+        return frame.minX + CGFloat((time - (windowEnd - range.seconds)) / range.seconds) * frame.width
+    }
+    private func yPosition(_ value: Double) -> CGFloat { plot.maxY - CGFloat(value / top) * plot.height }
+
+    private func timeFormat() -> String {
+        switch range {
+        case .hour: return "h:mm a"
+        case .day: return "h a"
+        case .week: return "EEE d"
+        case .month, .quarter: return "MMM d"
+        case .year: return "MMM yyyy"
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.card.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+        let frame = plot
+        let small: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular),
+                                                    .foregroundColor: Palette.secondary]
+        for step in 0...4 {
+            let value = top * Double(step) / 4
+            let y = yPosition(value)
+            NSColor.white.withAlphaComponent(step == 0 ? 0.25 : 0.08).setStroke()
+            let line = NSBezierPath()
+            line.move(to: NSPoint(x: frame.minX, y: y))
+            line.line(to: NSPoint(x: frame.maxX, y: y))
+            line.lineWidth = 1
+            line.stroke()
+            let text = memText(value) as NSString
+            let size = text.size(withAttributes: small)
+            text.draw(at: NSPoint(x: frame.minX - size.width - 8, y: y - size.height / 2), withAttributes: small)
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = timeFormat()
+        for step in 0...4 {
+            let time = windowEnd - range.seconds * Double(4 - step) / 4
+            let text = formatter.string(from: Date(timeIntervalSince1970: time)) as NSString
+            let size = text.size(withAttributes: small)
+            let x = min(max(xPosition(time) - size.width / 2, frame.minX - 10), bounds.width - size.width - 4)
+            text.draw(at: NSPoint(x: x, y: frame.maxY + 8), withAttributes: small)
+        }
+        guard !points.isEmpty else {
+            let message = "No history yet. Mac Activity records memory every minute while it is open." as NSString
+            let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: Palette.secondary]
+            let size = message.size(withAttributes: attributes)
+            message.draw(at: NSPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2), withAttributes: attributes)
+            return
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: frame.insetBy(dx: -1, dy: -2)).addClip()
+        let gap = Double(range.bucket) * 3
+        var segments: [[HistoryPoint]] = []
+        for point in points {
+            if let last = segments.last?.last, point.time - last.time <= gap { segments[segments.count - 1].append(point) }
+            else { segments.append([point]) }
+        }
+        for segment in segments {
+            if segment.count == 1 {
+                Palette.cyan.setFill()
+                NSBezierPath(ovalIn: NSRect(x: xPosition(segment[0].time) - 3, y: yPosition(segment[0].avg) - 3, width: 6, height: 6)).fill()
+                continue
+            }
+            let area = NSBezierPath()
+            area.move(to: NSPoint(x: xPosition(segment[0].time), y: frame.maxY))
+            for point in segment { area.line(to: NSPoint(x: xPosition(point.time), y: yPosition(point.avg))) }
+            area.line(to: NSPoint(x: xPosition(segment[segment.count - 1].time), y: frame.maxY))
+            area.close()
+            Palette.cyan.withAlphaComponent(0.16).setFill()
+            area.fill()
+            if range.bucket > 60 {
+                let peak = NSBezierPath()
+                for (index, point) in segment.enumerated() {
+                    let spot = NSPoint(x: xPosition(point.time), y: yPosition(point.peak))
+                    if index == 0 { peak.move(to: spot) } else { peak.line(to: spot) }
+                }
+                Palette.amber.withAlphaComponent(0.55).setStroke()
+                peak.lineWidth = 1
+                peak.stroke()
+            }
+            let line = NSBezierPath()
+            for (index, point) in segment.enumerated() {
+                let spot = NSPoint(x: xPosition(point.time), y: yPosition(point.avg))
+                if index == 0 { line.move(to: spot) } else { line.line(to: spot) }
+            }
+            Palette.cyan.setStroke()
+            line.lineWidth = 2
+            line.lineJoinStyle = .round
+            line.stroke()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        if let index = hoverIndex, index < points.count {
+            let point = points[index]
+            let x = xPosition(point.time)
+            NSColor.white.withAlphaComponent(0.35).setStroke()
+            let cross = NSBezierPath()
+            cross.move(to: NSPoint(x: x, y: frame.minY))
+            cross.line(to: NSPoint(x: x, y: frame.maxY))
+            cross.lineWidth = 1
+            cross.stroke()
+            Palette.cyan.setFill()
+            NSBezierPath(ovalIn: NSRect(x: x - 4, y: yPosition(point.avg) - 4, width: 8, height: 8)).fill()
+            let stamp = DateFormatter()
+            switch range {
+            case .hour, .day: stamp.dateFormat = "EEE MMM d, h:mm a"
+            case .week, .month: stamp.dateFormat = "EEE MMM d, h a"
+            case .quarter, .year: stamp.dateFormat = "EEE MMM d, yyyy"
+            }
+            var text = "\(stamp.string(from: Date(timeIntervalSince1970: point.time)))\naverage \(memText(point.avg))"
+            if range.bucket > 60 { text += "\npeak \(memText(point.peak))" }
+            let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                                                             .foregroundColor: Palette.text]
+            let size = (text as NSString).boundingRect(with: NSSize(width: 400, height: 200), options: .usesLineFragmentOrigin,
+                                                       attributes: attributes).size
+            var box = NSRect(x: x + 12, y: frame.minY + 6, width: size.width + 16, height: size.height + 12)
+            if box.maxX > bounds.maxX - 4 { box.origin.x = x - 12 - box.width }
+            NSColor(srgbRed: 0.04, green: 0.05, blue: 0.07, alpha: 0.95).setFill()
+            NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6).fill()
+            (text as NSString).draw(in: box.insetBy(dx: 8, dy: 6), withAttributes: attributes)
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let x = convert(event.locationInWindow, from: nil).x
+        hoverIndex = points.indices.min { abs(xPosition(points[$0].time) - x) < abs(xPosition(points[$1].time) - x) }
+        needsDisplay = true
+    }
+    override func mouseExited(with event: NSEvent) { hoverIndex = nil; needsDisplay = true }
+}
+
 // MARK: - Dashboard
 
 final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -492,6 +795,20 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rows: 8, accent: Palette.cyan)
     var memberPanel: NSPanel?
     var memberGroup: ProcessGroup?
+
+    let history = MemoryHistory()
+    var latestTracked: [Tracked] = []
+    let bootLine = label("Last full restart: …", color: Palette.text)
+    let screenLine = label("Screen session (WindowServer) started: …", color: Palette.text)
+    let historyButton = NSButton(title: "Memory History…", target: nil, action: nil)
+    let leakyButton = NSButton(title: "Restart Memory-Hungry Apps…", target: nil, action: nil)
+    var historyPanel: NSPanel?
+    let historyChart = HistoryChart()
+    let historyRangeControl = NSSegmentedControl(labels: HistoryRange.allCases.map { $0.title },
+                                                 trackingMode: .selectOne, target: nil, action: nil)
+    let historySummary = label("", color: Palette.secondary)
+    var historyApp = MemoryHistory.systemKey
+    var historyReloaded: Date = .distantPast
 
     var captionFields: [NSTextField] = []
     var bodyFields: [NSTextField] = []
@@ -728,6 +1045,28 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         bodyStack.addArrangedSubview(verdictBox)
         verdictBox.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
 
+        // 1b. When the Mac and its screen session last started, plus the tools for long uptimes
+        historyButton.target = self
+        historyButton.action = #selector(historyClicked)
+        historyButton.bezelStyle = .rounded
+        historyButton.toolTip = "Memory use over time for the whole Mac"
+        leakyButton.target = self
+        leakyButton.action = #selector(leakyClicked)
+        leakyButton.bezelStyle = .rounded
+        leakyButton.toolTip = "Finds apps whose memory keeps growing and restarts them gracefully, all at once"
+        controlFields += [bootLine, screenLine]
+        let uptimeText = stack(.vertical, spacing: 4)
+        uptimeText.addArrangedSubview(bootLine)
+        uptimeText.addArrangedSubview(screenLine)
+        let uptimeSpacer = NSView()
+        uptimeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let uptimeRow = stack(.horizontal, spacing: 12)
+        for view in [uptimeText, uptimeSpacer, historyButton, leakyButton] { uptimeRow.addArrangedSubview(view) }
+        let uptimeBox = card(uptimeRow)
+        bodyStack.addArrangedSubview(uptimeBox)
+        uptimeBox.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+        uptimeRow.widthAnchor.constraint(equalTo: uptimeBox.widthAnchor, constant: -32).isActive = true
+
         // 2. Health tiles, in priority order
         memBar.heightAnchor.constraint(equalToConstant: 10).isActive = true
         swapBar.heightAnchor.constraint(equalToConstant: 10).isActive = true
@@ -847,6 +1186,8 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         topToggle.font = .systemFont(ofSize: small)
         refreshPopup.font = .systemFont(ofSize: small)
         fixButtons.forEach { $0.font = .systemFont(ofSize: small, weight: .semibold) }
+        historyButton.font = .systemFont(ofSize: small)
+        leakyButton.font = .systemFont(ofSize: small)
         coreBars.barHeight = max(26, fontSize * 1.5)
         sizeLabel.stringValue = "\(Int(fontSize)) pt"
         sizeLabelWidth?.constant = fontSize * 3.4
@@ -960,6 +1301,14 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pingLine.stringValue = "Ping " + pings.joined(separator: " · ")
         pingLine.textColor = snapshot.pings.contains { $0.ok == false } ? Palette.red : Palette.secondary
         apply(levelFor(snapshot, "network"), tile: "NETWORK")
+
+        showUptime(snapshot)
+        latestTracked = snapshot.tracked ?? []
+        if !latestTracked.isEmpty {
+            var samples = latestTracked.map { (name: $0.name, mb: $0.total) }
+            samples.append((name: MemoryHistory.systemKey, mb: system.used))
+            if history.record(samples) { reloadHistory() }
+        }
 
         memGroups = Array(snapshot.memTop.prefix(8))
         cpuGroups = Array(snapshot.cpuTop.prefix(8))
@@ -1076,7 +1425,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         parts.append(group.hidden
             ? "macOS owns this process, so it cannot be quit without your password. Most system processes restart on their own."
-            : "Quit Gracefully asks it to close, like Command Q, so it can save first. Force Quit ends it immediately and unsaved work is lost.")
+            : "Quit Gracefully asks it to close, like Command Q, so it can save first. Quit and Restart does that, then opens it again fresh, which clears memory it has built up. Force Quit ends it immediately and unsaved work is lost.")
         if let path = group.path { parts.append(path) }
         return parts.joined(separator: "\n\n")
     }
@@ -1119,6 +1468,11 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
             actions.append(("Quit \(group.name) Gracefully", false, { [weak self] in
                 self?.terminate(targets, force: false, name: group.name, on: host)
             }))
+            if let app = restartableApp(pids: group.pids, name: group.name) {
+                actions.append(("Quit and Restart \(group.name)", false, { [weak self] in
+                    self?.restartApps([app], on: host)
+                }))
+            }
             actions.append(("Force Quit \(group.name)", true, { [weak self] in
                 self?.terminate(targets, force: true, name: group.name, on: host)
             }))
@@ -1126,10 +1480,19 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 actions.append(("Quit \(owner) Instead", false, { [weak self] in
                     self?.terminate(ownerTargets, force: false, name: owner, on: host)
                 }))
+                if restartableApp(pids: group.pids, name: group.name) == nil,
+                   let app = restartableApp(pids: ownerTargets, name: owner) {
+                    actions.append(("Quit and Restart \(owner)", false, { [weak self] in
+                        self?.restartApps([app], on: host)
+                    }))
+                }
                 actions.append(("Force Quit \(owner)", true, { [weak self] in
                     self?.terminate(ownerTargets, force: true, name: owner, on: host)
                 }))
             }
+        }
+        if history.hasData(app: group.name) {
+            actions.append(("Memory History…", false, { [weak self] in self?.showHistory(for: group.name) }))
         }
         if group.count > 1, group.members?.isEmpty == false {
             actions.append(("Show Each Process…", false, { [weak self] in self?.showMembers(group) }))
@@ -1184,6 +1547,202 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
             info("Could not start the log out",
                  "macOS did not allow it (\(error[NSAppleScript.errorMessage] ?? "unknown error")). Use the Apple menu, then Log Out.",
                  on: host)
+        }
+    }
+
+    // MARK: Restart, history and uptime
+
+    static let neverBulkRestart: Set<String> = [
+        "com.apple.finder", "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
+        "dev.warp.Warp-Stable", "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92",
+    ]
+
+    /// The regular, relaunchable app behind these processes, if there is one.
+    func restartableApp(pids: [Int], name: String) -> NSRunningApplication? {
+        let own = Bundle.main.bundleIdentifier
+        func usable(_ app: NSRunningApplication) -> Bool {
+            app.activationPolicy == .regular && app.bundleURL != nil && !app.isTerminated
+                && app.bundleIdentifier != own && app.bundleIdentifier != "com.apple.finder"
+        }
+        for pid in pids {
+            if let app = NSRunningApplication(processIdentifier: pid_t(pid)), usable(app) { return app }
+        }
+        return NSWorkspace.shared.runningApplications.first { usable($0) && $0.localizedName == name }
+    }
+
+    /// Asks each app to quit the normal way, waits for it to finish, then opens it again.
+    /// An app that is waiting on a "Save changes?" sheet is left alone and not relaunched.
+    func restartApps(_ apps: [NSRunningApplication], on host: NSWindow?) {
+        struct Item { let name: String; let url: URL; let app: NSRunningApplication }
+        var pending = apps.compactMap { app -> Item? in
+            guard let url = app.bundleURL else { return nil }
+            return Item(name: app.localizedName ?? url.deletingPathExtension().lastPathComponent, url: url, app: app)
+        }
+        guard !pending.isEmpty else { return }
+        pending.forEach { $0.app.terminate() }
+        let deadline = Date().addingTimeInterval(60)
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+            for item in pending where item.app.isTerminated {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    let configuration = NSWorkspace.OpenConfiguration()
+                    configuration.activates = false
+                    NSWorkspace.shared.openApplication(at: item.url, configuration: configuration) { _, error in
+                        guard let error else { return }
+                        DispatchQueue.main.async {
+                            self?.info("Could not reopen \(item.name)", error.localizedDescription, on: host)
+                        }
+                    }
+                }
+            }
+            pending.removeAll { $0.app.isTerminated }
+            if pending.isEmpty { timer.invalidate(); return }
+            if Date() > deadline {
+                timer.invalidate()
+                let names = pending.map { $0.name }.joined(separator: ", ")
+                self?.info("Still open: \(names)",
+                           "\(pending.count == 1 ? "It" : "They") did not quit within a minute, usually because of a Save prompt. "
+                           + "Finish that, quit it yourself, and reopen it. Nothing was force quit.", on: host)
+            }
+        }
+    }
+
+    struct RestartCandidate {
+        let name: String
+        let app: NSRunningApplication
+        let mb: Double
+        let reason: String
+        let score: Double
+    }
+
+    /// Apps whose memory has climbed over the last day, or that have run for days and grown large.
+    func restartCandidates() -> [RestartCandidate] {
+        let now = Date()
+        var seen = Set<pid_t>()
+        var found: [RestartCandidate] = []
+        for item in latestTracked where item.total >= 400 {
+            guard let app = restartableApp(pids: item.pids, name: item.name),
+                  !Dashboard.neverBulkRestart.contains(app.bundleIdentifier ?? ""), seen.insert(app.processIdentifier).inserted else { continue }
+            let age = app.launchDate.map { now.timeIntervalSince($0) }
+            if let growth = history.growth(app: item.name, now: now),
+               growth.perHour >= 10, growth.rise >= 200, growth.rise >= growth.start * 0.2 {
+                found.append(RestartCandidate(name: item.name, app: app, mb: item.total,
+                    reason: "grew \(memText(growth.rise)) in the last \(durationText(growth.hours * 3600))",
+                    score: growth.rise + 1000))
+            } else if let age, age >= 3 * 86400, item.total >= 1500 {
+                found.append(RestartCandidate(name: item.name, app: app, mb: item.total,
+                    reason: "open \(durationText(age)) and now large", score: item.total))
+            }
+        }
+        return found.sorted { $0.score > $1.score }
+    }
+
+    @objc func leakyClicked() {
+        let found = restartCandidates()
+        if found.isEmpty {
+            info("No apps need a restart right now",
+                 "Nothing has grown steadily over the last day, and no large app has been open for days. "
+                 + "History needs a few hours of readings before growth can be spotted.")
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Restart \(found.count) memory-hungry app\(found.count == 1 ? "" : "s")?"
+        alert.informativeText = "Each one is asked to quit the normal way, like Command Q, then opened again. "
+            + "Apps with unsaved work will ask you to save first and are left running if you do not. "
+            + "Uncheck anything you want to keep open."
+        let list = stack(.vertical, spacing: 8)
+        var boxes: [NSButton] = []
+        for candidate in found {
+            let box = NSButton(checkboxWithTitle: "\(candidate.name)  ·  \(memText(candidate.mb))  ·  \(candidate.reason)",
+                               target: nil, action: nil)
+            box.state = .on
+            boxes.append(box)
+            list.addArrangedSubview(box)
+        }
+        list.setFrameSize(list.fittingSize)
+        alert.accessoryView = list
+        alert.addButton(withTitle: "Restart Selected")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let chosen = zip(found, boxes).filter { $0.1.state == .on }.map { $0.0.app }
+            self?.restartApps(chosen, on: self?.window)
+        }
+    }
+
+    func showUptime(_ snapshot: Snapshot) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEE MMM d, h:mm a"
+        func line(_ title: String, _ epoch: Double?) -> String {
+            guard let epoch else { return "\(title): unknown" }
+            let ago = max(0, Date().timeIntervalSince1970 - epoch)
+            return "\(title): \(formatter.string(from: Date(timeIntervalSince1970: epoch)))  ·  \(durationText(ago)) ago"
+        }
+        bootLine.stringValue = line("Last full restart", snapshot.boot)
+        screenLine.stringValue = line("Screen session (WindowServer) started", snapshot.windowServerStart)
+        let stale = snapshot.boot.map { Date().timeIntervalSince1970 - $0 > 30 * 86400 } ?? false
+        bootLine.textColor = stale ? Palette.amber : Palette.text
+    }
+
+    // MARK: Memory history window
+
+    @objc func historyClicked() { showHistory(for: MemoryHistory.systemKey) }
+
+    @objc func historyRangeChanged() {
+        preferences.set(historyRangeControl.selectedSegment, forKey: "historyRange")
+        reloadHistory(force: true)
+    }
+
+    func showHistory(for name: String) {
+        historyApp = name
+        if historyPanel == nil {
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 900, height: 520),
+                                styleMask: [.titled, .closable, .resizable, .utilityWindow],
+                                backing: .buffered, defer: false)
+            panel.appearance = NSAppearance(named: .darkAqua)
+            panel.backgroundColor = Palette.background
+            panel.isReleasedWhenClosed = false
+            panel.level = .floating
+            panel.minSize = NSSize(width: 640, height: 380)
+            let saved = preferences.object(forKey: "historyRange") as? Int ?? HistoryRange.day.rawValue
+            historyRangeControl.selectedSegment = HistoryRange.allCases.indices.contains(saved) ? saved : HistoryRange.day.rawValue
+            historyRangeControl.target = self
+            historyRangeControl.action = #selector(historyRangeChanged)
+            historySummary.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
+            let note = label("Recorded every minute while Mac Activity is open. Hover the chart for exact values. "
+                             + "Amber line: the highest reading in each period.", color: Palette.secondary)
+            note.font = .systemFont(ofSize: 12)
+            let column = stack(.vertical, spacing: 12)
+            for view in [historyRangeControl, historySummary, historyChart, note] { column.addArrangedSubview(view) }
+            historyChart.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+            historyChart.heightAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+            let content = NSView()
+            fill(column, in: content, padding: 16)
+            panel.contentView = content
+            historyPanel = panel
+        }
+        historyPanel?.title = name == MemoryHistory.systemKey ? "Whole Mac: memory in use" : "\(name): memory history"
+        reloadHistory(force: true)
+        historyPanel?.center()
+        historyPanel?.makeKeyAndOrderFront(nil)
+    }
+
+    func reloadHistory(force: Bool = false) {
+        guard historyPanel?.isVisible == true else { return }
+        guard let range = HistoryRange(rawValue: max(0, historyRangeControl.selectedSegment)) else { return }
+        let now = Date()
+        historyChart.range = range
+        historyChart.windowEnd = now.timeIntervalSince1970
+        let points = history.series(app: historyApp, range: range, now: now)
+        historyChart.points = points
+        if let first = points.first, let last = points.last {
+            let change = last.avg - first.avg
+            let average = points.reduce(0) { $0 + $1.avg } / Double(points.count)
+            historySummary.stringValue = "Now \(memText(last.avg))   ·   Average \(memText(average))   ·   "
+                + "Peak \(memText(points.map { $0.peak }.max() ?? 0))   ·   "
+                + "Change \(change >= 0 ? "+" : "−")\(memText(abs(change)))"
+        } else {
+            historySummary.stringValue = "No readings in this range yet."
         }
     }
 

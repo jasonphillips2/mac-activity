@@ -636,6 +636,49 @@ def sysctl_value(name, ctype):
     return value.value if mach.sysctlbyname(name, C.byref(value), C.byref(size), None, 0) == 0 else None
 
 
+class TimeValue(C.Structure):
+    _fields_ = [("sec", C.c_long), ("usec", C.c_int)]
+
+
+def boot_time():
+    """Epoch seconds of the last full boot (kern.boottime), or None."""
+    value = TimeValue()
+    size = C.c_size_t(C.sizeof(value))
+    if mach.sysctlbyname(b"kern.boottime", C.byref(value), C.byref(size), None, 0):
+        return None
+    return float(value.sec)
+
+
+_start_cache = {}
+
+
+def raw_process_start(pid):
+    text = command_output("/bin/ps", "-o", "lstart=", "-p", str(pid)).strip()
+    if not text:
+        return None
+    try:
+        return time.mktime(time.strptime(" ".join(text.split()), "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        return None
+
+
+def process_start(pid):
+    """Wall-clock start (epoch seconds) of a process, cached per pid. Counts time asleep too.
+
+    Processes launched at boot, before the clock was set (launchd, WindowServer), report a start
+    time in 1970. For those, use the boot time plus their offset from launchd."""
+    if pid in _start_cache:
+        return _start_cache[pid]
+    started = raw_process_start(pid)
+    if started is not None and started < 1e9:
+        booted, init = boot_time(), raw_process_start(1)
+        started = booted + max(0.0, started - init) if booted and init is not None and init < 1e9 else None
+    if len(_start_cache) > 64:
+        _start_cache.clear()
+    _start_cache[pid] = started
+    return started
+
+
 class SwapUsage(C.Structure):
     _fields_ = [("total", C.c_uint64), ("avail", C.c_uint64), ("used", C.c_uint64),
                 ("pagesize", C.c_uint32), ("encrypted", C.c_int32)]
@@ -1123,6 +1166,10 @@ def stream_dashboard(interface_override, disk, pings, watcher, interval=1.0):
             "perCore": per_core, "efficiencyCores": efficiency_cores,
         }
         windowserver = next((r for r in everything if r["name"] == "WindowServer"), None)
+        # Per-app memory for the history database: every visible app above a small floor.
+        tracked = [{"name": r["name"], "total": round(r["total"]), "main": r["main"], "pids": r["pids"][:60]}
+                   for r in heapq.nlargest(60, everything, key=lambda r: r["total"])
+                   if r["total"] >= 40]
         snapshot = {
             "system": system, "levels": levels,
             "verdict": diagnose(system, levels, memory_top, cpu_top, disk_top, pings, windowserver, fixes),
@@ -1130,6 +1177,9 @@ def stream_dashboard(interface_override, disk, pings, watcher, interval=1.0):
             "memTop": memory_top, "cpuTop": cpu_top, "diskTop": disk_top,
             "interface": interface or "No default route", "down": down, "up": up,
             "disk": disk.rates, "topAvailable": top_fresh,
+            "boot": boot_time(),
+            "windowServerStart": process_start(windowserver["main"]) if windowserver else None,
+            "tracked": tracked,
             "pings": [{"target": ping.target, "ok": state[0], "ms": state[1]}
                       for ping, state in zip(pings, ping_states)],
         }
