@@ -79,6 +79,30 @@ func durationText(_ seconds: Double?) -> String {
     return "\(max(1, minutes)) m"
 }
 
+// Setting a field to the value it already shows still costs a layout and a redraw, and most
+// readings repeat from one sample to the next, so the dashboard only writes what changed.
+extension NSTextField {
+    func update(_ text: String, color: NSColor? = nil) {
+        if stringValue != text { stringValue = text }
+        if let color, textColor != color { textColor = color }
+    }
+}
+
+extension NSButton {
+    func update(title text: String, hidden: Bool) {
+        if !hidden, title != text { title = text }
+        if isHidden != hidden { isHidden = hidden }
+    }
+}
+
+extension NSView {
+    func updateLayer(background: CGColor? = nil, border: CGColor? = nil) {
+        guard let layer else { return }
+        if let background, layer.backgroundColor != background { layer.backgroundColor = background }
+        if let border, layer.borderColor != border { layer.borderColor = border }
+    }
+}
+
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
@@ -110,8 +134,8 @@ final class BarField: NSTextField {
 }
 
 final class LevelBar: NSView {
-    var fraction: CGFloat = 0 { didSet { needsDisplay = true } }
-    var color: NSColor = Palette.green { didSet { needsDisplay = true } }
+    var fraction: CGFloat = 0 { didSet { if abs(oldValue - fraction) > 0.001 { needsDisplay = true } } }
+    var color: NSColor = Palette.green { didSet { if oldValue != color { needsDisplay = true } } }
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 10) }
     override func draw(_ dirtyRect: NSRect) {
         NSColor(white: 1, alpha: 0.09).setFill()
@@ -125,7 +149,7 @@ final class LevelBar: NSView {
 }
 
 final class CoreBars: NSView {
-    var values: [Double] = [] { didSet { needsDisplay = true } }
+    var values: [Double] = [] { didSet { if oldValue != values { needsDisplay = true } } }
     var barHeight: CGFloat = 28 { didSet { invalidateIntrinsicContentSize() } }
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: barHeight) }
     override func draw(_ dirtyRect: NSRect) {
@@ -234,14 +258,20 @@ struct Tracked: Decodable {
     let main: Int
     let pids: [Int]
 }
+struct GroupDetail: Decodable {
+    let path: String?
+    let members: [Member]?
+}
 struct Snapshot: Decodable {
     let system: SystemInfo
     let levels: [String: String]
     let verdict: Verdict
-    let memTop: [ProcessGroup]
-    let cpuTop: [ProcessGroup]
-    let diskTop: [ProcessGroup]
-    let fixes: [ProcessGroup]
+    var memTop: [ProcessGroup]
+    var cpuTop: [ProcessGroup]
+    var diskTop: [ProcessGroup]
+    var fixes: [ProcessGroup]
+    /// Path and per-process rows, sent once per group however many lists it appears in.
+    let details: [String: GroupDetail]?
     let interface: String
     let down: Double?
     let up: Double?
@@ -250,7 +280,21 @@ struct Snapshot: Decodable {
     let pings: [PingInfo]
     let boot: Double?
     let windowServerStart: Double?
+    /// Sent about once a minute, when the history database is written; nil in other samples.
     let tracked: [Tracked]?
+
+    /// Copies each group's path and per-process rows back from `details`.
+    mutating func attachDetails() {
+        guard let details, !details.isEmpty else { return }
+        func attach(_ groups: inout [ProcessGroup]) {
+            for index in groups.indices {
+                guard let detail = details[groups[index].name] else { continue }
+                if groups[index].path == nil { groups[index].path = detail.path }
+                if groups[index].members == nil { groups[index].members = detail.members }
+            }
+        }
+        attach(&memTop); attach(&cpuTop); attach(&diskTop); attach(&fixes)
+    }
 }
 
 // MARK: - Tables
@@ -347,9 +391,16 @@ final class MetricTable: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func set(_ values: [[String]], fractions: [CGFloat]) {
+        let rounded = fractions.map { ($0 * 200).rounded() / 200 }  // half-percent steps are enough for a bar
+        guard values != rows || rounded != self.fractions else { return }
+        let changed = IndexSet((0..<rowCount).filter { row in
+            let before = row < rows.count ? rows[row] : nil, after = row < values.count ? values[row] : nil
+            let oldBar = row < self.fractions.count ? self.fractions[row] : 0, newBar = row < rounded.count ? rounded[row] : 0
+            return before != after || oldBar != newBar
+        })
         rows = values
-        self.fractions = fractions
-        table.reloadData()
+        self.fractions = rounded
+        table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
     }
 }
 
@@ -402,26 +453,44 @@ final class Collector {
         self.process = process
         self.input = input
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            let reader = output.fileHandleForReading
             var buffer = Data()
+            buffer.reserveCapacity(64 * 1024)
             let decoder = JSONDecoder()
+            let trackedMarker = Data("\"tracked\":".utf8)
             var reportedDecodeError = false
-            while true {
-                let chunk = output.fileHandleForReading.availableData
-                if chunk.isEmpty { break }
-                buffer.append(chunk)
-                while let end = buffer.firstIndex(of: 10) {
-                    let line = buffer[..<end]
-                    do {
-                        let snapshot = try decoder.decode(Snapshot.self, from: Data(line))
-                        DispatchQueue.main.async { self?.onSample?(snapshot) }
-                    } catch {
-                        if !reportedDecodeError {
-                            reportedDecodeError = true
-                            let message = "Could not read a collector sample: \(error)"
-                            DispatchQueue.main.async { self?.onError?(message) }
+            var finished = false
+            while !finished {
+                // This loop never returns to the dispatch queue, so without a pool of its own
+                // every autoreleased chunk from availableData would be kept forever.
+                autoreleasepool {
+                    let chunk = reader.availableData
+                    if chunk.isEmpty { finished = true; return }
+                    buffer.append(chunk)
+                    guard let last = buffer.lastIndex(of: 10) else {
+                        if buffer.count > 8 << 20 { buffer.removeAll(keepingCapacity: true) }
+                        return
+                    }
+                    // When several samples arrive together only the newest is worth drawing; an
+                    // older one is still decoded if it carries the once-a-minute history readings.
+                    var start = buffer.startIndex
+                    while start <= last, let end = buffer[start...last].firstIndex(of: 10) {
+                        let line = buffer[start..<end]
+                        start = end + 1
+                        guard end == last || line.range(of: trackedMarker) != nil else { continue }
+                        do {
+                            var snapshot = try decoder.decode(Snapshot.self, from: line)
+                            snapshot.attachDetails()
+                            DispatchQueue.main.async { self?.onSample?(snapshot) }
+                        } catch {
+                            if !reportedDecodeError {
+                                reportedDecodeError = true
+                                let message = "Could not read a collector sample: \(error)"
+                                DispatchQueue.main.async { self?.onError?(message) }
+                            }
                         }
                     }
-                    buffer.removeSubrange(...end)
+                    buffer.removeSubrange(..<(last + 1))
                 }
             }
             process.waitUntilExit()
@@ -464,7 +533,8 @@ struct HistoryPoint {
 
 final class MemoryHistory {
     static let systemKey = "Whole Mac"
-    static let sampleSeconds: TimeInterval = 60
+    /// The collector sends app readings once a minute; a little slack absorbs timing jitter.
+    static let sampleSeconds: TimeInterval = 50
     private var db: OpaquePointer?
     private var lastWrite: TimeInterval = 0
     private var lastPrune: TimeInterval = 0
@@ -584,6 +654,16 @@ final class HistoryChart: NSView {
     private let margin = NSEdgeInsets(top: 14, left: 78, bottom: 32, right: 18)
     override var isFlipped: Bool { true }
 
+    private static var formatters: [String: DateFormatter] = [:]
+    /// Date formatters are costly to create, so each format is made once.
+    static func formatter(_ format: String) -> DateFormatter {
+        if let made = formatters[format] { return made }
+        let made = DateFormatter()
+        made.dateFormat = format
+        formatters[format] = made
+        return made
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -636,8 +716,7 @@ final class HistoryChart: NSView {
             let size = text.size(withAttributes: small)
             text.draw(at: NSPoint(x: frame.minX - size.width - 8, y: y - size.height / 2), withAttributes: small)
         }
-        let formatter = DateFormatter()
-        formatter.dateFormat = timeFormat()
+        let formatter = HistoryChart.formatter(timeFormat())
         for step in 0...4 {
             let time = windowEnd - range.seconds * Double(4 - step) / 4
             let text = formatter.string(from: Date(timeIntervalSince1970: time)) as NSString
@@ -706,11 +785,11 @@ final class HistoryChart: NSView {
             cross.stroke()
             Palette.cyan.setFill()
             NSBezierPath(ovalIn: NSRect(x: x - 4, y: yPosition(point.avg) - 4, width: 8, height: 8)).fill()
-            let stamp = DateFormatter()
+            let stamp: DateFormatter
             switch range {
-            case .hour, .day: stamp.dateFormat = "EEE MMM d, h:mm a"
-            case .week, .month: stamp.dateFormat = "EEE MMM d, h a"
-            case .quarter, .year: stamp.dateFormat = "EEE MMM d, yyyy"
+            case .hour, .day: stamp = HistoryChart.formatter("EEE MMM d, h:mm a")
+            case .week, .month: stamp = HistoryChart.formatter("EEE MMM d, h a")
+            case .quarter, .year: stamp = HistoryChart.formatter("EEE MMM d, yyyy")
             }
             var text = "\(stamp.string(from: Date(timeIntervalSince1970: point.time)))\naverage \(memText(point.avg))"
             if range.bucket > 60 { text += "\npeak \(memText(point.peak))" }
@@ -817,6 +896,10 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var fontSize: CGFloat = 16
     var refreshInterval: Double = 1
     var received = false
+    var pendingSnapshot: Snapshot?
+    var wasOnScreen = true
+    static let hiddenInterval: Double = 10
+    var lastUptimeUpdate: Date = .distantPast
     var watchdog: Timer?
     var sizeLabelWidth: NSLayoutConstraint!
 
@@ -832,6 +915,8 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         collector.interval = refreshInterval
         buildWindow()
         collector.onSample = { [weak self] sample in self?.show(sample) }
+        NotificationCenter.default.addObserver(self, selector: #selector(occlusionChanged(_:)),
+                                               name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         collector.onError = { [weak self] error in
             self?.connection.stringValue = error
             self?.connection.textColor = Palette.red
@@ -944,9 +1029,8 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func apply(_ level: Level, tile name: String) {
-        tileStatus[name]?.stringValue = "● \(level.word)"
-        tileStatus[name]?.textColor = level.color
-        tileBox[name]?.layer?.borderColor = level == .ok ? NSColor.clear.cgColor : level.color.withAlphaComponent(0.85).cgColor
+        tileStatus[name]?.update("● \(level.word)", color: level.color)
+        tileBox[name]?.updateLayer(border: level == .ok ? NSColor.clear.cgColor : level.color.withAlphaComponent(0.85).cgColor)
     }
 
     // MARK: Window
@@ -1210,7 +1294,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let index = min(max(0, refreshPopup.indexOfSelectedItem), refreshChoices.count - 1)
         refreshInterval = refreshChoices[index]
         preferences.set(refreshInterval, forKey: "refreshInterval")
-        collector.setInterval(refreshInterval)
+        collector.setInterval(onScreen ? refreshInterval : max(refreshInterval, Dashboard.hiddenInterval))
     }
 
     @objc func changeOpacity() {
@@ -1236,79 +1320,89 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func show(_ snapshot: Snapshot) {
         received = true
-        connection.stringValue = "Live · \(intervalTitle(refreshInterval))" + (snapshot.topAvailable ? "" : " · system apps loading")
-        connection.textColor = Palette.green
+        // History is kept whether or not anyone is looking.
+        showUptimeIfNeeded(snapshot)
+        if let tracked = snapshot.tracked, !tracked.isEmpty {
+            latestTracked = tracked
+            var samples = tracked.map { (name: $0.name, mb: $0.total) }
+            samples.append((name: MemoryHistory.systemKey, mb: snapshot.system.used))
+            if history.record(samples) { reloadHistory() }
+        }
+        // Hidden, minimized or on another Space: keep the newest sample and draw it on return.
+        guard onScreen else {
+            pendingSnapshot = snapshot
+            return
+        }
+        pendingSnapshot = nil
+        draw(snapshot)
+    }
+
+    func draw(_ snapshot: Snapshot) {
+        connection.update("Live · \(intervalTitle(refreshInterval))" + (snapshot.topAvailable ? "" : " · system apps loading"),
+                          color: Palette.green)
 
         let verdict = Level(rawValue: snapshot.verdict.level) ?? .ok
-        verdictTitle.stringValue = snapshot.verdict.title
-        verdictTitle.textColor = verdict.color
-        verdictDetail.stringValue = snapshot.verdict.detail
-        verdictDetail.preferredMaxLayoutWidth = max(200, verdictBox.bounds.width - 32)
-        verdictDetail.invalidateIntrinsicContentSize()
-        verdictBox.layer?.backgroundColor = verdict == .ok
-            ? Palette.card.cgColor : verdict.color.withAlphaComponent(0.13).cgColor
-        verdictBox.layer?.borderColor = verdict == .ok
-            ? NSColor.clear.cgColor : verdict.color.withAlphaComponent(0.85).cgColor
+        verdictTitle.update(snapshot.verdict.title, color: verdict.color)
+        let detailWidth = max(200, verdictBox.bounds.width - 32)
+        if verdictDetail.stringValue != snapshot.verdict.detail || verdictDetail.preferredMaxLayoutWidth != detailWidth {
+            verdictDetail.stringValue = snapshot.verdict.detail
+            verdictDetail.preferredMaxLayoutWidth = detailWidth
+            verdictDetail.invalidateIntrinsicContentSize()
+        }
+        verdictBox.updateLayer(
+            background: verdict == .ok ? Palette.card.cgColor : verdict.color.withAlphaComponent(0.13).cgColor,
+            border: verdict == .ok ? NSColor.clear.cgColor : verdict.color.withAlphaComponent(0.85).cgColor)
 
         fixes = Array(snapshot.fixes.prefix(3))
         windowServerGroup = (snapshot.memTop + snapshot.cpuTop).first { $0.name == "WindowServer" }
         for (index, button) in fixButtons.enumerated() {
             if index < fixes.count {
-                button.title = "Quit \(fixes[index].name)  ·  frees \(memText(fixes[index].frees ?? fixes[index].total))"
-                button.isHidden = false
+                button.update(title: "Quit \(fixes[index].name)  ·  frees \(memText(fixes[index].frees ?? fixes[index].total))", hidden: false)
             } else if index == 3, let server = windowServerGroup, server.total >= 3000 || server.cpu >= 60 {
-                button.title = "Reset screen drawing  ·  WindowServer \(memText(server.total))"
-                button.isHidden = false
+                button.update(title: "Reset screen drawing  ·  WindowServer \(memText(server.total))", hidden: false)
             } else {
-                button.isHidden = true
+                button.update(title: "", hidden: true)
             }
         }
-        fixRow.isHidden = fixButtons.allSatisfy { $0.isHidden }
+        let noFixes = fixButtons.allSatisfy { $0.isHidden }
+        if fixRow.isHidden != noFixes { fixRow.isHidden = noFixes }
 
         let system = snapshot.system
         let memoryLevel = levelFor(snapshot, "memory")
-        memBig.stringValue = "\(memText(system.used)) / \(memText(system.memTotal))"
+        memBig.update("\(memText(system.used)) / \(memText(system.memTotal))")
         memBar.fraction = system.memTotal > 0 ? CGFloat(system.used / system.memTotal) : 0
         memBar.color = memoryLevel.color
         let swapRatio = system.memTotal > 0 ? system.swapUsed / system.memTotal : 0
         swapBar.fraction = CGFloat(min(1, swapRatio))
         swapBar.color = swapRatio >= 0.5 ? Palette.red : swapRatio >= 0.15 ? Palette.amber : Palette.green
-        memLine1.stringValue = "Swap \(memText(system.swapUsed)) · \(num(system.swapRate, 0)) MB/s"
-        memLine2.stringValue = "App \(memText(system.app)) · Wired \(memText(system.wired))"
-        memLine3.stringValue = "Compressed \(memText(system.compressed))"
+        memLine1.update("Swap \(memText(system.swapUsed)) · \(num(system.swapRate, 0)) MB/s")
+        memLine2.update("App \(memText(system.app)) · Wired \(memText(system.wired))")
+        memLine3.update("Compressed \(memText(system.compressed))")
         apply(memoryLevel, tile: "MEMORY")
 
-        cpuBig.stringValue = "\(num(system.cpu, 0))% busy"
-        cpuLine.stringValue = "Load \(num(system.load1, 0)) · \(system.cores) cores"
+        cpuBig.update("\(num(system.cpu, 0))% busy")
+        cpuLine.update("Load \(num(system.load1, 0)) · \(system.cores) cores")
         coreBars.values = system.perCore
         let performance = max(0, system.cores - system.efficiencyCores)
-        coreCaption.stringValue = system.efficiencyCores > 0
+        coreCaption.update(system.efficiencyCores > 0
             ? "\(system.efficiencyCores) efficiency + \(performance) performance cores"
-            : "\(system.cores) cores"
+            : "\(system.cores) cores")
         apply(levelFor(snapshot, "cpu"), tile: "CPU")
 
-        diskBig.stringValue = "Read \(num(snapshot.disk?.read, 1))"
-        diskLine1.stringValue = "Write \(num(snapshot.disk?.write, 1)) MB/s"
-        diskLine2.stringValue = snapshot.diskTop.first.map { "Busiest: \($0.name)" } ?? "Nothing busy"
+        diskBig.update("Read \(num(snapshot.disk?.read, 1))")
+        diskLine1.update("Write \(num(snapshot.disk?.write, 1)) MB/s")
+        diskLine2.update(snapshot.diskTop.first.map { "Busiest: \($0.name)" } ?? "Nothing busy")
         apply(levelFor(snapshot, "disk"), tile: "DISK")
 
-        netBig.stringValue = "↓\(num(snapshot.down, 1)) ↑\(num(snapshot.up, 1))"
-        netLine.stringValue = "Mbps · \(snapshot.interface)"
+        netBig.update("↓\(num(snapshot.down, 1)) ↑\(num(snapshot.up, 1))")
+        netLine.update("Mbps · \(snapshot.interface)")
         let pings = snapshot.pings.map { ping -> String in
             if let ms = ping.ms { return "\(Int(ms)) ms" }
             return ping.ok == false ? "lost" : "…"
         }
-        pingLine.stringValue = "Ping " + pings.joined(separator: " · ")
-        pingLine.textColor = snapshot.pings.contains { $0.ok == false } ? Palette.red : Palette.secondary
+        pingLine.update("Ping " + pings.joined(separator: " · "),
+                        color: snapshot.pings.contains { $0.ok == false } ? Palette.red : Palette.secondary)
         apply(levelFor(snapshot, "network"), tile: "NETWORK")
-
-        showUptime(snapshot)
-        latestTracked = snapshot.tracked ?? []
-        if !latestTracked.isEmpty {
-            var samples = latestTracked.map { (name: $0.name, mb: $0.total) }
-            samples.append((name: MemoryHistory.systemKey, mb: system.used))
-            if history.record(samples) { reloadHistory() }
-        }
 
         memGroups = Array(snapshot.memTop.prefix(8))
         cpuGroups = Array(snapshot.cpuTop.prefix(8))
@@ -1328,6 +1422,28 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
                .first(where: { $0.name == name && $0.members != nil }) {
             memberGroup = fresh
             refreshMembers()
+        }
+    }
+
+    // MARK: Visibility
+
+    /// True while the dashboard or its process list can actually be seen.
+    var onScreen: Bool {
+        [window, memberPanel].contains { candidate in
+            guard let candidate else { return false }
+            return candidate.isVisible && candidate.occlusionState.contains(.visible)
+        }
+    }
+
+    @objc func occlusionChanged(_ notification: Notification) {
+        let visible = onScreen
+        guard visible != wasOnScreen else { return }
+        wasOnScreen = visible
+        // While nobody can see it, sample every 10 s: enough for history, far less work.
+        collector.setInterval(visible ? refreshInterval : max(refreshInterval, Dashboard.hiddenInterval))
+        if visible, let snapshot = pendingSnapshot {
+            pendingSnapshot = nil
+            draw(snapshot)
         }
     }
 
@@ -1670,18 +1786,23 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// The uptime lines count minutes, so redrawing them every few seconds is enough.
+    func showUptimeIfNeeded(_ snapshot: Snapshot) {
+        guard onScreen, Date().timeIntervalSince(lastUptimeUpdate) >= 5 else { return }
+        lastUptimeUpdate = Date()
+        showUptime(snapshot)
+    }
+
     func showUptime(_ snapshot: Snapshot) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEE MMM d, h:mm a"
+        let formatter = HistoryChart.formatter("EEE MMM d, h:mm a")
         func line(_ title: String, _ epoch: Double?) -> String {
             guard let epoch else { return "\(title): unknown" }
             let ago = max(0, Date().timeIntervalSince1970 - epoch)
             return "\(title): \(formatter.string(from: Date(timeIntervalSince1970: epoch)))  ·  \(durationText(ago)) ago"
         }
-        bootLine.stringValue = line("Last full restart", snapshot.boot)
-        screenLine.stringValue = line("Screen session (WindowServer) started", snapshot.windowServerStart)
         let stale = snapshot.boot.map { Date().timeIntervalSince1970 - $0 > 30 * 86400 } ?? false
-        bootLine.textColor = stale ? Palette.amber : Palette.text
+        bootLine.update(line("Last full restart", snapshot.boot), color: stale ? Palette.amber : Palette.text)
+        screenLine.update(line("Screen session (WindowServer) started", snapshot.windowServerStart))
     }
 
     // MARK: Memory history window
