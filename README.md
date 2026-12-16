@@ -7,6 +7,13 @@ It has two parts:
 - `src/mac-activity.py`: a Python collector that reads system stats (libproc, Mach, IOKit) and streams JSON samples. It also runs on its own as a curses dashboard in the terminal.
 - `src/MacActivity.swift`: the AppKit window that launches the collector and displays the results.
 
+## Changes in 3.2
+
+- **Much lighter**: fixes a leak that let the window grow by about 1.8 GB a day of use. It now stays around 35 MB however long it runs.
+- **Less CPU**: total CPU use is down by more than half. `top` runs every 10 seconds instead of every 3, network counters are read directly instead of running `netstat`, and one long-running `ping` replaces a new one every few seconds.
+- **Idles when hidden**: while the window is covered, minimized or on another Space, readings slow to every 10 seconds and nothing is redrawn. Memory history keeps recording.
+- Mac Activity no longer offers to quit itself.
+
 ## Features added in 3.1
 
 - **Quit and Restart**: the quit dialog can now quit an app the normal way and reopen it, which clears memory it has built up. Apps with unsaved work ask to save first and are left alone if you do not.
@@ -18,7 +25,7 @@ History is stored only on your Mac, in `~/Library/Application Support/Mac Activi
 
 ## Install
 
-1. Download `MacActivity-3.1.dmg` from the [Releases](../../releases) page.
+1. Download `MacActivity-3.2.dmg` from the [Releases](../../releases) page.
 2. Open it and drag **Mac Activity** to **Applications**.
 3. The app is not notarized, so the first launch needs one extra step: right-click the app, choose **Open**, then confirm. If macOS still blocks it, run `xattr -dr com.apple.quarantine "/Applications/Mac Activity.app"`.
 
@@ -35,7 +42,7 @@ Everything is read locally. Mac Activity makes no network connections and sends 
 
 ```
 ./build.sh              # builds build/Mac Activity.app (universal)
-./build.sh --dmg        # also builds build/MacActivity-3.1.dmg
+./build.sh --dmg        # also builds build/MacActivity-3.2.dmg
 ./build.sh --install    # also copies it to /Applications and opens it
 ./run-terminal.sh       # terminal version, no build needed
 ```

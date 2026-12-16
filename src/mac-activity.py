@@ -12,6 +12,7 @@ import json
 import re
 import queue
 import shutil
+import struct
 import signal
 import subprocess
 import sys
@@ -394,15 +395,66 @@ def default_interface():
     return None
 
 
-def interface_sample(interface):
-    if interface:
-        for line in command_output("/usr/sbin/netstat", "-I", interface, "-b", "-n").splitlines():
-            fields = line.split()
-            if (len(fields) >= 10 and fields[0].rstrip("*") == interface
-                    and fields[2].startswith("<Link#")
-                    and fields[-5].isdigit() and fields[-2].isdigit()):
-                return time.monotonic(), interface, int(fields[-5]), int(fields[-2])
+libc = mach
+libc.sysctl.argtypes = [C.POINTER(C.c_int), C.c_uint, C.c_void_p, C.POINTER(C.c_size_t), C.c_void_p, C.c_size_t]
+libc.if_nametoindex.argtypes = [C.c_char_p]
+libc.if_nametoindex.restype = C.c_uint
+IFLIST2 = (C.c_int * 6)(4, 17, 0, 0, 6, 0)  # CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0
+COUNTER_WRAP = 2**32  # the routing socket reports byte counters modulo 2^32
+
+
+def native_interface_counters(interface):
+    """Bytes in and out from the kernel's interface list, with no process launch."""
+    index = libc.if_nametoindex(interface.encode())
+    if not index:
+        return None
+    size = C.c_size_t(0)
+    if libc.sysctl(IFLIST2, 6, None, C.byref(size), None, 0) != 0 or not size.value:
+        return None
+    size.value += 4096  # interfaces can appear between the two calls
+    buffer = C.create_string_buffer(size.value)
+    if libc.sysctl(IFLIST2, 6, buffer, C.byref(size), None, 0) != 0:
+        return None
+    raw = memoryview(buffer.raw)[:size.value]
+    offset = 0
+    while offset + 112 <= len(raw):
+        length, _, kind = struct.unpack_from("HBB", raw, offset)
+        if length == 0:
+            break
+        # RTM_IFINFO2 (0x12): if_msghdr2, whose if_data64 starts at byte 32.
+        if kind == 0x12 and struct.unpack_from("H", raw, offset + 12)[0] == index:
+            received, sent = struct.unpack_from("QQ", raw, offset + 96)
+            return received, sent
+        offset += length
     return None
+
+
+def interface_sample(interface):
+    if not interface:
+        return None
+    try:
+        counters = native_interface_counters(interface)
+    except (OSError, struct.error, UnicodeError):
+        counters = None
+    if counters:
+        return (time.monotonic(), interface) + counters
+    for line in command_output("/usr/sbin/netstat", "-I", interface, "-b", "-n").splitlines():
+        fields = line.split()
+        if (len(fields) >= 10 and fields[0].rstrip("*") == interface
+                and fields[2].startswith("<Link#")
+                and fields[-5].isdigit() and fields[-2].isdigit()):
+            return time.monotonic(), interface, int(fields[-5]), int(fields[-2])
+    return None
+
+
+def counter_rates(current, previous):
+    """Mbps down and up between two samples, or None when they cannot be compared."""
+    if not current or not previous or current[1] != previous[1]:
+        return None
+    elapsed = current[0] - previous[0]
+    if elapsed <= 0:
+        return None
+    return tuple((current[i] - previous[i]) % COUNTER_WRAP * 8e-6 / elapsed for i in (2, 3))
 
 
 def network_parts(interface, current, previous):
@@ -410,12 +462,10 @@ def network_parts(interface, current, previous):
         return [("plain", "Default route unavailable")]
     if not current:
         return [("plain", f"{interface} · counters unavailable")]
-    if not previous or current[1] != previous[1] or min(
-        current[2] - previous[2], current[3] - previous[3]
-    ) < 0:
+    rates = counter_rates(current, previous)
+    if rates is None:
         return [("plain", f"{interface} · sampling…")]
-    factor = 8e-6 / (current[0] - previous[0])
-    down, up = ((current[i] - previous[i]) * factor for i in (2, 3))
+    down, up = rates
     return [
         ("plain", interface),
         ("download", f"↓ {down:.3f} Mbps ({down / 1000:.6f} Gbps)"),
@@ -544,6 +594,66 @@ class PingMonitor:
         with self.lock:
             recent = list(self.results)
         return [("hint", "waiting…")] * (4 - len(recent)) + recent
+
+
+class StreamingPing(PingMonitor):
+    """One long-running ping instead of a new process for every probe. Used by the app, where
+    launching a ping every few seconds cost more than the probe itself."""
+
+    REPLY = re.compile(r"time[=<]([\d.]+)\s*ms")
+
+    def __init__(self, target, interval=3):
+        super().__init__(target, interval)
+        self.child = None
+        self.last_line = None
+
+    def record(self, style, outcome):
+        with self.lock:
+            self.results.append((style, f"{time.strftime('%H:%M:%S')} {outcome}"))
+            self.last_line = time.monotonic()
+
+    def watchdog(self):
+        # A ping that goes quiet (no reply and no timeout line) counts as lost.
+        while not self.stopping.wait(self.interval):
+            with self.lock:
+                quiet = self.last_line is not None and time.monotonic() - self.last_line > self.interval * 3 + 2
+            if quiet:
+                self.record("upload", "lost")
+
+    def run(self):
+        threading.Thread(target=self.watchdog, daemon=True).start()
+        while not self.stopping.is_set():
+            try:
+                self.child = subprocess.Popen(
+                    ["/sbin/ping", "-n", "-i", str(self.interval), "-W", "2000", self.target],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, errors="replace", env=locale,
+                )
+            except OSError:
+                self.record("upload", "error")
+                self.stopping.wait(10)
+                continue
+            with self.lock:
+                self.last_line = time.monotonic()
+            for line in self.child.stdout:
+                reply = self.REPLY.search(line)
+                if reply:
+                    milliseconds = float(reply[1])
+                    latency = f"{milliseconds:.0f}ms" if milliseconds < 1000 else f"{milliseconds / 1000:.1f}s"
+                    self.record("download", latency)
+                elif line.startswith("Request timeout") or "No route to host" in line or "is down" in line:
+                    self.record("upload", "lost")
+            self.child.wait()
+            if not self.stopping.is_set():
+                # ping exits when the network disappears; try again shortly.
+                self.record("upload", "lost")
+                self.stopping.wait(self.interval)
+
+    def stop(self):
+        self.stopping.set()
+        child = self.child
+        if child is not None and child.poll() is None:
+            child.terminate()
 
 
 def ping_rows(pings, width):
@@ -788,12 +898,12 @@ class TopWatcher:
     LINE = re.compile(r"^\s*(\d+)\s+(.+?)\s+(\d+(?:\.\d+)?)\s+(\d+[BKMG]?)[+-]?\s+(\d+[BKMG]?)[+-]?\s+([a-z]+)\s*$")
     UNITS = {"B": 1 / 2**20, "K": 1 / 1024, "M": 1.0, "G": 1024.0}
 
-    def __init__(self, interval=3):
+    def __init__(self, interval=10):
         self.interval = interval
         self.lock = threading.Lock()
         self.data = {}
         self.stamp = None
-        self.frames = 0
+        self.cpu_valid = False
         self.child = None
         self.stopping = threading.Event()
         self.restart = threading.Event()
@@ -806,36 +916,47 @@ class TopWatcher:
         return float(number) * TopWatcher.UNITS[unit]
 
     def set_interval(self, seconds):
-        wanted = max(3, min(30, int(seconds * 2 + 0.999)))
+        # top is the costliest part of the collector. It only supplies compressed memory and the
+        # processes libproc cannot see, which change slowly, so it runs no more than every 10 s.
+        wanted = max(10, min(30, int(seconds * 2 + 0.999)))
         if wanted != self.interval:
             self.interval = wanted
             self.restart.set()
             if self.child is not None and self.child.poll() is None:
                 self.child.terminate()
 
-    def publish(self, frame):
+    def publish(self, frame, cpu_valid):
+        """Each top run reports 0% CPU for everything in its first frame. A first frame is
+        used only when nothing better is held; otherwise the last good frame stays until the
+        new run produces its second."""
         with self.lock:
-            self.frames += 1
+            if not cpu_valid and self.cpu_valid:
+                return
             self.data = frame
+            self.cpu_valid = cpu_valid
             self.stamp = time.monotonic()
 
     def run(self):
+        # top hands over a frame only when the next one starts, a full interval later. One quick
+        # single frame first puts system processes on screen at once instead of after 10 s.
+        quick = True
         while not self.stopping.is_set():
             self.restart.clear()
             try:
                 self.child = subprocess.Popen(
-                    ["/usr/bin/top", "-l", "0", "-s", str(self.interval), "-stats",
+                    ["/usr/bin/top", "-l", "1" if quick else "0", "-s", str(self.interval), "-stats",
                      "pid,command,cpu,mem,cmprs,state"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     text=True, errors="replace", env=locale,
                 )
             except OSError:
                 return
-            frame = {}
+            frame, frames = {}, 0
             for line in self.child.stdout:
                 if line.startswith("Processes:"):
                     if frame:
-                        self.publish(frame)
+                        frames += 1
+                        self.publish(frame, frames >= 2)
                     frame = {}
                     continue
                 match = self.LINE.match(line)
@@ -845,7 +966,11 @@ class TopWatcher:
                         self.mib(match[5]), match[6],
                     )
             if frame and not self.restart.is_set():
-                self.publish(frame)
+                frames += 1
+                self.publish(frame, frames >= 2)
+            if quick:
+                quick = False
+                continue
             if not self.restart.is_set():
                 self.stopping.wait(2)
 
@@ -864,8 +989,7 @@ class TopWatcher:
     def snapshot(self):
         with self.lock:
             age = None if self.stamp is None else time.monotonic() - self.stamp
-            # The first frame reports 0% CPU for everything, so it is not trusted for CPU.
-            return self.data, age, self.frames >= 2
+            return self.data, age, self.cpu_valid
 
 
 def clamp_interval(value):
@@ -978,6 +1102,7 @@ def stream_dashboard(interface_override, disk, pings, watcher, interval=1.0):
     efficiency_cores = sysctl_value(b"hw.perflevel1.logicalcpu", C.c_int) or 0
     disk.sample()
     last_route_check = last_network = last = time.monotonic()
+    last_tracked = float("-inf")
 
     while True:
         wake.wait(max(0, last + settings["interval"] - time.monotonic()))
@@ -990,15 +1115,17 @@ def stream_dashboard(interface_override, disk, pings, watcher, interval=1.0):
         cores = core_ticks()
         cpu, per_core = cpu_load(cores, previous_cores)
 
-        if not interface_override and now - last_route_check >= 4:
-            interface = default_interface()
-            last_route_check = now
+        # The default route rarely changes, so look it up every 30 seconds, or at once when the
+        # current interface stops answering.
+        if not interface_override and (now - last_route_check >= 30 or previous_network is None):
+            if now - last_route_check >= 4:
+                interface = default_interface()
+                last_route_check = now
         if now - last_network >= 2:
             network = interface_sample(interface)
-            if network and previous_network and network[1] == previous_network[1]:
-                elapsed = network[0] - previous_network[0]
-                if elapsed > 0 and all(network[i] >= previous_network[i] for i in (2, 3)):
-                    down, up = ((network[i] - previous_network[i]) * 8e-6 / elapsed for i in (2, 3))
+            rates = counter_rates(network, previous_network)
+            if rates is not None:
+                down, up = rates
             previous_network, last_network = network, now
         disk.sample()
 
@@ -1078,7 +1205,7 @@ def stream_dashboard(interface_override, disk, pings, watcher, interval=1.0):
 
         def export(record):
             """A group plus what the app needs to be specific: owner app, uptime and each process."""
-            biggest = sorted(members.get(record["name"], []), key=lambda m: m[1] + m[2], reverse=True)[:8]
+            biggest = heapq.nlargest(8, members.get(record["name"], []), key=lambda m: m[1] + m[2])
             owner_name, owner_pid = resolver.owner(record["main"])
             if owner_name == record["name"]:
                 owner_name = None
@@ -1088,34 +1215,49 @@ def stream_dashboard(interface_override, disk, pings, watcher, interval=1.0):
             exported.update({
                 "owner": owner_name,
                 "ownerPids": (owner_group["pids"] if owner_group else [owner_pid] if owner_pid else [])[:200],
-                "path": resolver.path(record["main"]) or None,
                 "up": uptime(record["main"]),
-                "members": [{"pid": pid, "name": member_name(record["name"], resolver.label(pid)),
-                             "ram": round(ram), "cmprs": round(comp),
-                             "cpu": round(cpu_value, 1), "up": uptime(pid)}
-                            for pid, ram, comp, cpu_value in biggest],
             })
+            # Path and per-process rows go once per group in "details", however many lists the
+            # group ranks in. Only groups of several processes get rows.
+            detail = {"path": resolver.path(record["main"]) or None}
+            if record["count"] > 1:
+                detail["members"] = [{"pid": pid, "name": member_name(record["name"], resolver.label(pid)),
+                                      "ram": round(ram), "cmprs": round(comp),
+                                      "cpu": round(cpu_value, 1), "up": uptime(pid)}
+                                     for pid, ram, comp, cpu_value in biggest]
+            details[record["name"]] = detail
             return exported
+
+        exported_cache, details = {}, {}
+
+        def export_once(record):
+            # A group can rank in several lists; build its export once per sample.
+            hit = exported_cache.get(record["name"])
+            if hit is None:
+                hit = exported_cache[record["name"]] = export(record)
+            return hit
 
         def trimmed(rows, limit, floor, field):
             ranked = [r for r in heapq.nlargest(limit, rows, key=lambda r: r[field]) if r[field] >= floor]
-            return [export(r) for r in ranked]
+            return [export_once(r) for r in ranked]
 
         memory_top = trimmed(everything, 10, 1, "total")
         cpu_top = trimmed(everything, 8, 0.5, "cpu")
         disk_top = trimmed(everything, 6, 0.02, "io")
 
         # The specific things to quit first: the biggest killable apps, or the app that owns them.
+        # The app showing this dashboard is never offered: it cannot quit itself from there.
         fixes, seen = [], set()
+        dashboard_pid = os.getppid()
         for group in memory_top:
             if group["hidden"]:
                 continue
             owner = group.get("owner")
             target = groups.get(owner) if owner in groups and not groups[owner]["hidden"] else groups.get(group["name"])
-            if target is None or target["name"] in seen:
+            if target is None or target["name"] in seen or dashboard_pid in target["pids"]:
                 continue
             seen.add(target["name"])
-            item = export(target)
+            item = dict(export_once(target))
             owned = target["name"] != group["name"]
             item["frees"] = round(target["total"] + (group["total"] if owned else 0))
             if owned:
@@ -1162,28 +1304,35 @@ def stream_dashboard(interface_override, disk, pings, watcher, interval=1.0):
             "wired": round(counters["wired"]), "compressed": round(counters["compressed"]),
             "cached": round(counters["cached"]), "freePct": free_percent, "pressure": pressure,
             "swapUsed": round(swap_used), "swapTotal": round(swap_total), "swapRate": round(swap_rate, 1),
-            "load1": load1, "load5": load5, "load15": load15, "cpu": cpu, "cores": core_count,
+            "load1": round(load1, 2), "load5": round(load5, 2), "load15": round(load15, 2),
+            "cpu": None if cpu is None else round(cpu, 1), "cores": core_count,
             "perCore": per_core, "efficiencyCores": efficiency_cores,
         }
         windowserver = next((r for r in everything if r["name"] == "WindowServer"), None)
         # Per-app memory for the history database: every visible app above a small floor.
-        tracked = [{"name": r["name"], "total": round(r["total"]), "main": r["main"], "pids": r["pids"][:60]}
-                   for r in heapq.nlargest(60, everything, key=lambda r: r["total"])
-                   if r["total"] >= 40]
+        # It is written once a minute, so it is sent once a minute rather than with every sample.
+        tracked = None
+        if now - last_tracked >= 60:
+            last_tracked = now
+            tracked = [{"name": r["name"], "total": round(r["total"]), "main": r["main"],
+                        "pids": ([r["main"]] + [pid for pid in r["pids"] if pid != r["main"]])[:8]}
+                       for r in heapq.nlargest(60, everything, key=lambda r: r["total"])
+                       if r["total"] >= 40]
         snapshot = {
             "system": system, "levels": levels,
             "verdict": diagnose(system, levels, memory_top, cpu_top, disk_top, pings, windowserver, fixes),
-            "fixes": fixes,
-            "memTop": memory_top, "cpuTop": cpu_top, "diskTop": disk_top,
+            "fixes": fixes, "details": details,
+            "memTop": memory_top[:8], "cpuTop": cpu_top, "diskTop": disk_top,
             "interface": interface or "No default route", "down": down, "up": up,
             "disk": disk.rates, "topAvailable": top_fresh,
             "boot": boot_time(),
             "windowServerStart": process_start(windowserver["main"]) if windowserver else None,
-            "tracked": tracked,
             "pings": [{"target": ping.target, "ok": state[0], "ms": state[1]}
                       for ping, state in zip(pings, ping_states)],
         }
-        print(json.dumps(snapshot, allow_nan=False), flush=True)
+        if tracked is not None:
+            snapshot["tracked"] = tracked
+        print(json.dumps(snapshot, allow_nan=False, separators=(",", ":")), flush=True)
         previous, previous_cores, counters_before, last = current, cores, raw_counters or counters_before, now
 
 
@@ -1195,8 +1344,12 @@ def monitor(interface_override, json_mode=False, interval=1.0):
                "-t", "external", "-J", "bytes_in,bytes_out"]
     child = None
     watcher = TopWatcher() if json_mode else None
-    # The app mode probes every 3 seconds: each probe launches a ping process.
-    pings = [PingMonitor(target, 3 if json_mode else 1) for target in ("8.8.8.8", "google.com")]
+    if json_mode:
+        # The app keeps one ping running to 8.8.8.8 and checks google.com, which also tests DNS,
+        # every 15 seconds: 4 process launches a minute instead of 40.
+        pings = [StreamingPing("8.8.8.8", 3), PingMonitor("google.com", 15)]
+    else:
+        pings = [PingMonitor(target, 1) for target in ("8.8.8.8", "google.com")]
     try:
         for ping in pings:
             ping.thread.start()
@@ -1219,6 +1372,8 @@ def monitor(interface_override, json_mode=False, interval=1.0):
     finally:
         for ping in pings:
             ping.stopping.set()
+            if isinstance(ping, StreamingPing):
+                ping.stop()
         for ping in pings:
             if ping.thread.ident is not None:
                 ping.thread.join(timeout=4)
